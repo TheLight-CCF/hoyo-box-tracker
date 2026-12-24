@@ -1,0 +1,16 @@
+# 敏感信息：Cookie / 本地配置
+.env
+.env.*
+!.env.example
+
+# 本地数据：原始样本、SQLite 数据库
+data/
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+
+# 构建产物
+target/
+*.exe
+*.pdb
