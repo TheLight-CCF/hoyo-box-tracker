@@ -12,5 +12,6 @@ data/
 
 # 构建产物
 target/
+src-tauri/gen/
 *.exe
 *.pdb

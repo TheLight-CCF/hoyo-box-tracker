@@ -1,0 +1,87 @@
+//! IPC 命令统一的错误类型。
+
+use hoyo_box_core::{
+    auth::AuthError, config::ConfigError, db::DbError, models::Game, sync::SyncError,
+};
+use qrcode::types::QrError;
+use serde::{Serialize, Serializer};
+use thiserror::Error;
+
+pub type CommandResult<T> = Result<T, CommandError>;
+
+/// 序列化为 `{ "code", "message", "retcode", "retry_after_secs" }`，后两项不适用时为 `null`。
+///
+/// 前端应当依据 `code` 判断错误类型，`message` 可以直接展示给用户。
+#[derive(Debug, Error)]
+pub enum CommandError {
+    #[error(transparent)]
+    Auth(#[from] AuthError),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    Db(#[from] DbError),
+    #[error(transparent)]
+    Sync(#[from] SyncError),
+    #[error("生成二维码图片失败：{0}")]
+    QrImage(#[from] QrError),
+    #[error("这次扫码登录已经结束，请重新获取二维码")]
+    QrLoginNotFound,
+    #[error("不支持的游戏：{0}")]
+    InvalidGame(String),
+    #[error("{game}刚刚同步过，请在 {retry_after_secs} 秒后再试")]
+    Cooldown { game: Game, retry_after_secs: u64 },
+    #[error("{0}正在同步，请稍候")]
+    SyncInProgress(Game),
+    #[error("本地还没有{0}的数据，请先同步一次")]
+    NoSnapshot(Game),
+    #[error("本地数据中没有 ID 为 {0} 的角色")]
+    CharacterNotFound(u32),
+}
+
+impl CommandError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Auth(err) => err.code(),
+            Self::Config(err) => err.code(),
+            Self::Db(err) => err.code(),
+            Self::Sync(err) => err.code(),
+            Self::QrImage(_) => "QR_IMAGE",
+            Self::QrLoginNotFound => "QR_LOGIN_NOT_FOUND",
+            Self::InvalidGame(_) => "INVALID_GAME",
+            Self::Cooldown { .. } => "SYNC_COOLDOWN",
+            Self::SyncInProgress(_) => "SYNC_IN_PROGRESS",
+            Self::NoSnapshot(_) => "NO_SNAPSHOT",
+            Self::CharacterNotFound(_) => "CHARACTER_NOT_FOUND",
+        }
+    }
+}
+
+impl Serialize for CommandError {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Payload {
+            code: &'static str,
+            message: String,
+            /// 米游社原始返回码。
+            retcode: Option<i64>,
+            retry_after_secs: Option<u64>,
+        }
+
+        Payload {
+            code: self.code(),
+            message: self.to_string(),
+            retcode: match self {
+                Self::Auth(err) => err.retcode(),
+                Self::Sync(err) => err.retcode(),
+                _ => None,
+            },
+            retry_after_secs: match self {
+                Self::Cooldown {
+                    retry_after_secs, ..
+                } => Some(*retry_after_secs),
+                _ => None,
+            },
+        }
+        .serialize(serializer)
+    }
+}

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Hoyo Box Tracker</title>
+    <script type="module" src="main.js"></script>
+  </head>
+  <body>
+    <h1>Hoyo Box Tracker</h1>
+    <p id="status">正在读取本地状态……</p>
+
+    <p>
+      <button id="login">扫码登录</button>
+      <button id="logout">退出登录</button>
+    </p>
+    <p>
+      <button data-sync="genshin">同步原神</button>
+      <button data-sync="starrail">同步星铁</button>
+      <button data-sync="all">全部同步</button>
+    </p>
+    <p>
+      <label>
+        查看
+        <select id="game">
+          <option value="genshin">原神</option>
+          <option value="starrail">星穹铁道</option>
+        </select>
+      </label>
+      <button data-query="get_box">角色列表</button>
+      <button data-query="get_events">变更记录</button>
+      <button data-query="export_ai_context">AI 上下文</button>
+      <label>角色 ID <input id="char-id" size="10" inputmode="numeric" /></label>
+      <button data-query="get_character_detail">角色详情</button>
+    </p>
+    <pre id="output"></pre>
+
+    <dialog id="login-dialog">
+      <p id="login-message"></p>
+      <img id="login-qr" alt="登录二维码" />
+      <form method="dialog"><button>取消</button></form>
+    </dialog>
+  </body>
+</html>

@@ -31,6 +31,12 @@ pub enum StoreError {
     Corrupt { line: usize, column: usize },
 }
 
+impl StoreError {
+    pub fn code(&self) -> &'static str {
+        "CREDENTIAL_STORE"
+    }
+}
+
 impl From<serde_json::Error> for StoreError {
     fn from(err: serde_json::Error) -> Self {
         Self::Corrupt {
@@ -234,6 +240,15 @@ impl CredentialStore {
         Ok(Some(updated))
     }
 
+    /// 删除整个凭证文件，包括以前登录过的其他账号。文件损坏时同样可以清除。
+    pub(super) fn clear(&self) -> Result<(), StoreError> {
+        let _guard = self.guard();
+        match retry_while_denied(|| fs::remove_file(&self.path)) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => Ok(result?),
+        }
+    }
+
     fn guard(&self) -> MutexGuard<'_, ()> {
         self.lock.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -261,7 +276,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         fs::create_dir_all(parent)?;
     }
     let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-    let result = write_synced(&temp, bytes).and_then(|()| replace_with_retry(&temp, path));
+    let result =
+        write_synced(&temp, bytes).and_then(|()| retry_while_denied(|| fs::rename(&temp, path)));
     if result.is_err() {
         // 临时文件里有凭证，失败时必须清理；清理失败不掩盖原始错误。
         let _ = fs::remove_file(&temp);
@@ -275,18 +291,18 @@ fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
     file.sync_all()
 }
 
-/// Windows 上目标文件被杀毒软件或编辑器短暂占用时替换会失败，稍等重试。
-fn replace_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+/// Windows 上文件被杀毒软件或编辑器短暂占用时，替换与删除会失败，稍等重试。
+fn retry_while_denied(operation: impl Fn() -> io::Result<()>) -> io::Result<()> {
     const ATTEMPTS: u32 = 10;
     for _ in 1..ATTEMPTS {
-        match fs::rename(from, to) {
+        match operation() {
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 thread::sleep(Duration::from_millis(50));
             }
             result => return result,
         }
     }
-    fs::rename(from, to)
+    operation()
 }
 
 #[cfg(test)]
@@ -314,6 +330,10 @@ pub(crate) mod tests {
         pub(crate) fn write_raw(&self, text: &str) {
             fs::create_dir_all(&self.dir).unwrap();
             fs::write(&self.store.path, text).unwrap();
+        }
+
+        pub(crate) fn write_accounts(&self, accounts: &[MhyAccount]) {
+            self.write_raw(&serde_json::json!({ "mhy_accounts": accounts }).to_string());
         }
     }
 
@@ -400,6 +420,26 @@ pub(crate) mod tests {
         assert_eq!(temp.store.active_account().unwrap().unwrap().uid, "2");
         assert_eq!(temp.store.account("2").unwrap().unwrap().device.fp(), None);
         assert!(temp.store.update("3", |_| {}).unwrap().is_none());
+    }
+
+    #[test]
+    fn clear_removes_every_account_even_from_a_corrupt_file() {
+        let temp = TempStore::new();
+        temp.store.clear().unwrap();
+
+        temp.store.upsert(account("1")).unwrap();
+        temp.store.upsert(account("2")).unwrap();
+        temp.store.clear().unwrap();
+        assert!(temp.store.active_account().unwrap().is_none());
+        assert_eq!(
+            fs::read_dir(&temp.dir).unwrap().count(),
+            0,
+            "凭证应从磁盘删除"
+        );
+
+        temp.write_raw("v2_SECRET");
+        temp.store.clear().unwrap();
+        assert!(temp.store.active_account().unwrap().is_none());
     }
 
     #[test]

@@ -1,16 +1,20 @@
-//! 快照转换、`build_hash` 计算与 Diff 对比。
+//! 快照转换、`build_hash` 计算与 Diff 对比，以及由快照生成的角色列表与 AI 上下文。
 //!
 //! 全部是纯函数：不访问网络与数据库，也不读取系统时间，可以完全离线测试。
 
+mod ai_context;
 mod diff;
 mod genshin;
 mod hash;
 mod raw;
+mod roster;
 #[cfg(test)]
 pub(crate) mod samples;
 mod starrail;
 
+pub use ai_context::ai_context;
 pub use diff::{carry_over, diff};
 pub use genshin::convert_genshin;
 pub use hash::build_hash;
+pub use roster::{CharacterSummary, SetCount, roster};
 pub use starrail::convert_starrail;

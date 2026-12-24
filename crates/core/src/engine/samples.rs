@@ -19,7 +19,7 @@ pub(crate) fn starrail() -> StarRailRaw {
 
 fn load<T: DeserializeOwned>(file: &str) -> T {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("data/raw_samples")
+        .join("../../data/raw_samples")
         .join(file);
     let text = fs::read_to_string(&path).unwrap_or_else(|err| {
         panic!(

@@ -1,6 +1,6 @@
 //! SQLite 持久化：`snapshots` 存完整快照，`diff_events` 存变更事件。
 //!
-//! 唯一的写入口是 [`Database::record`]：先与最新快照对比，没有变化就不写入。
+//! 唯一的写入口是 [`Database::record`]：先与最新快照对比，没有变化就不新增记录。
 
 use std::{fs, io, path::Path};
 
@@ -23,8 +23,9 @@ CREATE TABLE IF NOT EXISTS snapshots (
     id         INTEGER PRIMARY KEY,
     game       TEXT    NOT NULL,
     uid        TEXT    NOT NULL,
-    fetched_at INTEGER NOT NULL, -- 毫秒时间戳
-    data       TEXT    NOT NULL  -- 完整的 AccountSnapshot JSON
+    fetched_at INTEGER NOT NULL, -- 首次取得该状态的时间（毫秒时间戳），也是事件的时间
+    synced_at  INTEGER NOT NULL, -- 最近一次同步确认仍无变化的时间（毫秒时间戳）
+    data       TEXT    NOT NULL  -- 最近一次同步得到的完整 AccountSnapshot JSON
 );
 CREATE INDEX IF NOT EXISTS idx_snapshots_account ON snapshots (game, uid);
 
@@ -73,7 +74,7 @@ impl Serialize for DbError {
 pub enum SyncOutcome {
     /// 该账号的首份快照，已保存为后续对比的基线，不产生事件。
     Baseline,
-    /// 无变化，没有写入任何数据。
+    /// 无变化，没有新增记录，只刷新了最新快照的内容与同步时间。
     Unchanged,
     /// 有变化，新快照与事件均已保存。
     Changed { events: Vec<DiffEvent> },
@@ -87,6 +88,14 @@ pub struct EventRecord {
     pub fetched_at: i64,
     #[serde(flatten)]
     pub event: DiffEvent,
+}
+
+/// 数据库的概况。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DbStats {
+    pub snapshots: u32,
+    pub events: u32,
+    pub size_bytes: i64,
 }
 
 pub struct Database {
@@ -109,6 +118,9 @@ impl Database {
     }
 
     /// 与该账号的最新快照对比，有变化时在同一个事务中保存新快照与事件。
+    ///
+    /// 没有变化时不新增记录，但会用本次的数据覆盖最新快照：面板、旅行者的当前元素等内容即使
+    /// 改变也不产生事件，若不覆盖，界面就会一直显示旧值。
     pub fn record(&mut self, mut snapshot: AccountSnapshot) -> Result<SyncOutcome, DbError> {
         // 读取之前就取得写锁，避免与另一个进程基于同一份旧快照重复记录。
         let tx = self
@@ -120,13 +132,16 @@ impl Database {
             return Ok(SyncOutcome::Baseline);
         };
         let events = diff(&previous, &snapshot);
-        if events.is_empty() {
-            return Ok(SyncOutcome::Unchanged);
-        }
         carry_over(previous, &mut snapshot);
-        insert(&tx, &snapshot, &events)?;
+        let outcome = if events.is_empty() {
+            refresh_latest(&tx, &snapshot)?;
+            SyncOutcome::Unchanged
+        } else {
+            insert(&tx, &snapshot, &events)?;
+            SyncOutcome::Changed { events }
+        };
         tx.commit()?;
-        Ok(SyncOutcome::Changed { events })
+        Ok(outcome)
     }
 
     /// 该账号的最新快照；从未同步过时返回 `None`。
@@ -136,6 +151,46 @@ impl Database {
         uid: &str,
     ) -> Result<Option<AccountSnapshot>, DbError> {
         latest_snapshot(&self.conn, game, uid)
+    }
+
+    /// 该账号最近一次成功同步的时间（毫秒时间戳）；从未同步过时返回 `None`。
+    pub fn last_synced_at(&self, game: Game, uid: &str) -> Result<Option<i64>, DbError> {
+        let synced_at = self.conn.query_row(
+            "SELECT MAX(synced_at) FROM snapshots WHERE game = ?1 AND uid = ?2",
+            params![game.as_str(), uid],
+            |row| row.get(0),
+        )?;
+        Ok(synced_at)
+    }
+
+    /// 最近一次同步某款游戏的账号；从未同步过时返回 `None`。
+    pub fn last_synced_uid(&self, game: Game) -> Result<Option<String>, DbError> {
+        let uid = self
+            .conn
+            .query_row(
+                "SELECT uid FROM snapshots WHERE game = ?1 ORDER BY synced_at DESC, id DESC LIMIT 1",
+                [game.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(uid)
+    }
+
+    pub fn stats(&self) -> Result<DbStats, DbError> {
+        let stats = self.conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM snapshots), (SELECT COUNT(*) FROM diff_events),
+                    page_count * page_size
+             FROM pragma_page_count(), pragma_page_size()",
+            [],
+            |row| {
+                Ok(DbStats {
+                    snapshots: row.get(0)?,
+                    events: row.get(1)?,
+                    size_bytes: row.get(2)?,
+                })
+            },
+        )?;
+        Ok(stats)
     }
 
     /// 该账号最近的变更事件，由新到旧，最多 `limit` 条。
@@ -186,13 +241,29 @@ fn latest_snapshot(
     Ok(data.map(|data| serde_json::from_str(&data)).transpose()?)
 }
 
+/// 用无变化的快照覆盖该账号的最新记录。`fetched_at` 是事件的时间，保持不变。
+fn refresh_latest(tx: &Transaction, snapshot: &AccountSnapshot) -> Result<(), DbError> {
+    tx.execute(
+        "UPDATE snapshots SET synced_at = ?3, data = ?4
+         WHERE id = (SELECT MAX(id) FROM snapshots WHERE game = ?1 AND uid = ?2)",
+        params![
+            snapshot.game.as_str(),
+            snapshot.uid,
+            snapshot.fetched_at,
+            serde_json::to_string(snapshot)?
+        ],
+    )?;
+    Ok(())
+}
+
 fn insert(
     tx: &Transaction,
     snapshot: &AccountSnapshot,
     events: &[DiffEvent],
 ) -> Result<(), DbError> {
     tx.execute(
-        "INSERT INTO snapshots (game, uid, fetched_at, data) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO snapshots (game, uid, fetched_at, synced_at, data)
+         VALUES (?1, ?2, ?3, ?3, ?4)",
         params![
             snapshot.game.as_str(),
             snapshot.uid,
@@ -284,7 +355,7 @@ mod tests {
         assert_eq!(sync(&mut db, &original, 1), SyncOutcome::Baseline);
         assert_eq!(rows(&db), (1, 0), "首次同步只保存基线");
         assert_eq!(sync(&mut db, &original, 2), SyncOutcome::Unchanged);
-        assert_eq!(rows(&db), (1, 0), "无变化时不写入");
+        assert_eq!(rows(&db), (1, 0), "无变化时不新增记录");
 
         let SyncOutcome::Changed { mut events } = sync(&mut db, &tampered, 3) else {
             panic!("应当检测到变更");
@@ -308,6 +379,73 @@ mod tests {
 
         assert_eq!(sync(&mut db, &tampered, 4), SyncOutcome::Unchanged);
         assert_eq!(rows(&db), (2, 2));
+        assert_eq!(db.last_synced_at(Game::StarRail, UID).unwrap(), Some(4));
+        let records = db.recent_events(Game::StarRail, UID, 10).unwrap();
+        assert!(
+            records.iter().all(|record| record.fetched_at == 3),
+            "再次同步不应改变事件的时间"
+        );
+    }
+
+    /// 解锁属性加成类行迹只影响面板，不产生事件，但界面应当看到新的面板。
+    #[test]
+    fn changes_without_events_still_refresh_the_latest_snapshot() {
+        let mut db = memory();
+        let mut entry = samples::starrail_entry();
+        db.record(starrail(vec![entry.clone()], 1)).unwrap();
+        entry["properties"] = json!([{ "property_type": 4, "final": "138" }]);
+        let refreshed = starrail(vec![entry], 2);
+
+        assert_eq!(
+            db.record(refreshed.clone()).unwrap(),
+            SyncOutcome::Unchanged
+        );
+        assert_eq!(rows(&db), (1, 0));
+        assert_eq!(
+            db.latest_snapshot(Game::StarRail, UID).unwrap(),
+            Some(refreshed)
+        );
+    }
+
+    #[test]
+    fn sync_times_and_stats_are_reported_per_account() {
+        let mut db = memory();
+        assert_eq!(db.last_synced_at(Game::StarRail, UID).unwrap(), None);
+        assert_eq!(db.last_synced_uid(Game::StarRail).unwrap(), None);
+
+        let first = starrail(vec![samples::starrail_entry()], 1);
+        let other = AccountSnapshot {
+            uid: "100000002".to_owned(),
+            fetched_at: 2,
+            ..first.clone()
+        };
+        db.record(first.clone()).unwrap();
+        db.record(other).unwrap();
+        assert_eq!(
+            db.last_synced_uid(Game::StarRail).unwrap().as_deref(),
+            Some("100000002")
+        );
+
+        // 没有变化的同步也算数。
+        let again = AccountSnapshot {
+            fetched_at: 3,
+            ..first
+        };
+        assert_eq!(db.record(again).unwrap(), SyncOutcome::Unchanged);
+        assert_eq!(
+            db.last_synced_uid(Game::StarRail).unwrap().as_deref(),
+            Some(UID)
+        );
+        assert_eq!(db.last_synced_at(Game::StarRail, UID).unwrap(), Some(3));
+        assert_eq!(
+            db.last_synced_at(Game::StarRail, "100000002").unwrap(),
+            Some(2)
+        );
+        assert_eq!(db.last_synced_uid(Game::Genshin).unwrap(), None);
+
+        let stats = db.stats().unwrap();
+        assert_eq!((stats.snapshots, stats.events), (2, 0));
+        assert!(stats.size_bytes > 0);
     }
 
     /// 只升级天赋 / 行迹也要更新数据库中的快照，否则界面会一直显示旧等级。

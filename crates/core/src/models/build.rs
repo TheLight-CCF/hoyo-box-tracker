@@ -20,6 +20,14 @@ impl BuildDetail {
         outer.iter().chain(inner)
     }
 
+    /// 核心面板。
+    pub fn panel(&self) -> &[Stat] {
+        match self {
+            Self::Genshin(build) => &build.panel,
+            Self::StarRail(build) => &build.panel,
+        }
+    }
+
     /// 全部可升级的天赋 / 行迹。
     pub fn talents(&self) -> &[Talent] {
         match self {
@@ -76,11 +84,27 @@ pub struct Equip {
     pub name: String,
     pub rarity: u32,
     pub level: u32,
-    /// 所属套装。星铁接口不返回套装信息，始终为 `None`。
+    /// 所属套装。星铁接口不返回套装信息，始终为 `None`，展示时使用 [`Equip::set_name`]。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub set: Option<EquipSet>,
     pub main_stat: Stat,
     pub sub_stats: Vec<Stat>,
+}
+
+impl Equip {
+    /// 用于展示的套装名。
+    ///
+    /// 没有套装信息时以部件名中「的」之前的部分代替：星铁同一套装的部件都以相同的前缀命名，
+    /// 如「铁骑的索敌战盔」「铁骑的摧坚铁腕」都得到「铁骑」。
+    pub fn set_name(&self) -> &str {
+        match &self.set {
+            Some(set) => &set.name,
+            None => self
+                .name
+                .split_once('的')
+                .map_or(&self.name, |(prefix, _)| prefix),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -41,13 +41,13 @@ pub fn carry_over(previous: AccountSnapshot, current: &mut AccountSnapshot) {
     }
 }
 
-/// 生成 `summary` 所用的游戏术语。
-struct Terms {
-    rank: &'static str,
+/// 面向用户的文案所用的游戏术语。
+pub(super) struct Terms {
+    pub(super) rank: &'static str,
     talent: &'static str,
-    weapon: &'static str,
-    refinement: &'static str,
-    equip: &'static str,
+    pub(super) weapon: &'static str,
+    pub(super) refinement: &'static str,
+    pub(super) equip: &'static str,
     /// 部位名称，依次对应 `pos` 1、2、3……
     slots: &'static [&'static str],
 }
@@ -73,7 +73,7 @@ const STARRAIL: Terms = Terms {
 const UNEQUIPPED: &str = "未装备";
 
 impl Terms {
-    fn of(game: Game) -> &'static Self {
+    pub(super) fn of(game: Game) -> &'static Self {
         match game {
             Game::Genshin => &GENSHIN,
             Game::StarRail => &STARRAIL,

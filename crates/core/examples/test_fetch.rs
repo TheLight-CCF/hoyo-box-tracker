@@ -9,7 +9,7 @@
 use std::{fs, path::Path, process::ExitCode};
 
 use anyhow::Context;
-use hoyo_box_tracker::{
+use hoyo_box_core::{
     auth::{CredentialStore, DEFAULT_CREDENTIALS_PATH, MhyAuth},
     config::AppConfig,
     fetcher::{FetchError, MysClient},
@@ -17,7 +17,13 @@ use hoyo_box_tracker::{
 use serde::Serialize;
 use tracing_subscriber::EnvFilter;
 
-const SAMPLE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/data/raw_samples");
+const SAMPLE_DIR: &str = "data/raw_samples";
+
+/// 项目根目录。凭证与样本保存在其中的 `data/`，与桌面程序共用。
+fn project_root() -> &'static Path {
+    let core = Path::new(env!("CARGO_MANIFEST_DIR"));
+    core.ancestors().nth(2).unwrap_or(core)
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -41,10 +47,10 @@ async fn main() -> ExitCode {
 /// 返回是否全部成功。单个游戏失败不影响另一个。
 async fn run() -> anyhow::Result<bool> {
     let auth = MhyAuth::new(CredentialStore::new(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join(DEFAULT_CREDENTIALS_PATH),
+        project_root().join(DEFAULT_CREDENTIALS_PATH),
     ))?;
-    let mut config =
-        AppConfig::load(auth.store()).context("请先运行 cargo run --example qr_login")?;
+    let mut config = AppConfig::load(auth.store(), &project_root().join(".env"))
+        .context("请先运行 cargo run --example qr_login")?;
     anyhow::ensure!(
         config.genshin_uid.is_some() || config.starrail_uid.is_some(),
         "没有可用的游戏 UID：请重新扫码登录，或在 .env 中填写 GENSHIN_UID / STARRAIL_UID"
@@ -89,11 +95,12 @@ fn report(game: &str, file: &str, names: &[&str], raw: &impl Serialize) -> anyho
         names.iter().take(3).copied().collect::<Vec<_>>().join("、")
     );
 
-    fs::create_dir_all(SAMPLE_DIR).with_context(|| format!("无法创建目录 {SAMPLE_DIR}"))?;
-    let path = Path::new(SAMPLE_DIR).join(file);
+    let dir = project_root().join(SAMPLE_DIR);
+    fs::create_dir_all(&dir).with_context(|| format!("无法创建目录 {}", dir.display()))?;
+    let path = dir.join(file);
     fs::write(&path, serde_json::to_vec_pretty(raw)?)
         .with_context(|| format!("无法写入 {}", path.display()))?;
-    println!("[{game}] 原始数据已保存：data/raw_samples/{file}");
+    println!("[{game}] 原始数据已保存：{SAMPLE_DIR}/{file}");
     Ok(())
 }
 

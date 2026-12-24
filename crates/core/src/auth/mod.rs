@@ -13,7 +13,10 @@ pub mod constants;
 mod device;
 mod store;
 
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    time::{Duration, Instant},
+};
 
 use reqwest::{
     Client, Request, RequestBuilder,
@@ -57,9 +60,17 @@ impl AuthError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Api(err) => err.code(),
-            Self::Store(_) => "CREDENTIAL_STORE",
+            Self::Store(err) => err.code(),
             Self::DeviceFingerprint(_) => "DEVICE_FINGERPRINT",
             Self::AccountNotFound => "ACCOUNT_NOT_FOUND",
+        }
+    }
+
+    /// 米游社原始返回码（仅业务错误具备）。
+    pub fn retcode(&self) -> Option<i64> {
+        match self {
+            Self::Api(err) | Self::DeviceFingerprint(err) => err.retcode(),
+            Self::Store(_) | Self::AccountNotFound => None,
         }
     }
 
@@ -77,11 +88,7 @@ impl From<reqwest::Error> for AuthError {
 
 impl Serialize for AuthError {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let retcode = match self {
-            Self::Api(err) | Self::DeviceFingerprint(err) => err.retcode(),
-            _ => None,
-        };
-        fetcher::serialize_error(serializer, self.code(), &self.to_string(), retcode)
+        fetcher::serialize_error(serializer, self.code(), &self.to_string(), self.retcode())
     }
 }
 
@@ -90,9 +97,15 @@ pub struct QrLoginSession {
     url: String,
     ticket: String,
     device_id: String,
+    expires_at: Instant,
 }
 
 impl QrLoginSession {
+    /// 登录票据，用来区分不同的登录会话。它可以换取凭证，不要写入日志。
+    pub fn ticket(&self) -> &str {
+        &self.ticket
+    }
+
     /// 二维码内容。它含有登录票据，只应渲染成二维码，不要写入日志。
     pub fn url(&self) -> &str {
         &self.url
@@ -153,16 +166,21 @@ impl MhyAuth {
             url: data_str(&envelope, "/url")?,
             ticket: data_str(&envelope, "/ticket")?,
             device_id,
+            expires_at: Instant::now() + c::QR_LOGIN_TIMEOUT,
         })
     }
 
     /// 查询一次扫码状态。用户已确认时，换取凭证、查询角色并保存后返回 `Confirmed`。
     ///
-    /// 返回 [`AuthError::is_transient`] 错误时可以继续查询同一会话。
+    /// 返回 [`AuthError::is_transient`] 错误时可以继续查询同一会话。会话超过
+    /// [`QR_LOGIN_TIMEOUT`](c::QR_LOGIN_TIMEOUT) 后直接返回 `Expired`，不再发出请求。
     pub async fn poll_qr_status(
         &self,
         session: &QrLoginSession,
     ) -> Result<QrLoginStatus, AuthError> {
+        if Instant::now() >= session.expires_at {
+            return Ok(QrLoginStatus::Expired);
+        }
         let request = self.qr_request(
             c::QUERY_QR_LOGIN_URL,
             &json!({ "ticket": session.ticket }),
@@ -183,6 +201,11 @@ impl MhyAuth {
                 Ok(QrLoginStatus::Confirmed { account })
             }
         }
+    }
+
+    /// 退出登录：清除本机保存的全部凭证，包括以前登录过的其他账号。
+    pub fn logout(&self) -> Result<(), AuthError> {
+        Ok(self.store.clear()?)
     }
 
     /// 重新查询已登录账号绑定的游戏角色并保存。
@@ -505,6 +528,7 @@ mod tests {
             device_id: None,
             device_fp: None,
             device_account: Some(uid.to_owned()),
+            account: None,
         }
     }
 
@@ -604,6 +628,22 @@ mod tests {
         config.device_account = None;
         auth().ensure_device_fp(&mut config).await.unwrap();
         assert_eq!(config.device_fp, None);
+    }
+
+    #[tokio::test]
+    async fn timed_out_session_expires_without_any_request() {
+        let mut auth = auth();
+        // 代理指向不可达的地址：如果真的发出请求，得到的会是网络错误。
+        let proxy = reqwest::Proxy::all("http://127.0.0.1:1").unwrap();
+        auth.http = Client::builder().proxy(proxy).build().unwrap();
+        let session = QrLoginSession {
+            url: String::new(),
+            ticket: "ticket-1".to_owned(),
+            device_id: "device-1".to_owned(),
+            expires_at: Instant::now(),
+        };
+        let status = auth.poll_qr_status(&session).await.unwrap();
+        assert_eq!(status, QrLoginStatus::Expired);
     }
 
     #[test]

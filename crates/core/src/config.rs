@@ -2,13 +2,15 @@
 //!
 //! 所有错误信息只提及变量名，绝不回显变量内容，避免泄露 Cookie。
 
-use std::{collections::HashMap, fmt};
+use std::{collections::HashMap, fmt, path::Path};
 
+use serde::Serialize;
 use thiserror::Error;
 
 use crate::{
-    auth::{CredentialStore, MhyAccount, StoreError},
-    fetcher::{GENSHIN_BIZ, STARRAIL_BIZ},
+    auth::{AccountView, CredentialStore, MhyAccount, StoreError},
+    fetcher::{GENSHIN_BIZ, GameRole, STARRAIL_BIZ},
+    models::Game,
 };
 
 /// 米游社 Cookie。`Debug` 已脱敏，且不实现 `Display`，防止被误打印。
@@ -55,6 +57,16 @@ pub enum ConfigError {
     Store(#[from] StoreError),
 }
 
+impl ConfigError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::NotLoggedIn => "NOT_LOGGED_IN",
+            Self::Malformed | Self::Io(_) => "ENV_FILE",
+            Self::Store(err) => err.code(),
+        }
+    }
+}
+
 /// 旧版 `.env.example` 中的占位文字；原样保留时视为未填写，不覆盖扫码凭证。
 const COOKIE_PLACEHOLDER: &str = "你的ltoken";
 
@@ -67,12 +79,16 @@ pub struct AppConfig {
     pub device_fp: Option<String>,
     /// 设备标识所属的已保存账号；手动指定了 Cookie 或设备标识时为 `None`。
     pub device_account: Option<String>,
+    /// Cookie 所属的已保存账号；手动指定了 Cookie 时为 `None`。
+    pub account: Option<AccountView>,
 }
 
 impl AppConfig {
-    /// 读取配置。优先级：进程环境变量 > `.env` > 扫码登录保存的凭证。
-    pub fn load(store: &CredentialStore) -> Result<Self, ConfigError> {
-        let file_vars = match dotenvy::dotenv_iter() {
+    /// 读取配置。优先级：进程环境变量 > `env_file`（可以不存在）> 扫码登录保存的凭证。
+    ///
+    /// `.env` 的位置由调用方指定：桌面程序的工作目录取决于启动方式，不能据此查找。
+    pub fn load(store: &CredentialStore, env_file: &Path) -> Result<Self, ConfigError> {
+        let file_vars = match dotenvy::from_path_iter(env_file) {
             Ok(iter) => iter
                 .collect::<Result<HashMap<_, _>, _>>()
                 .map_err(redact_dotenv_error)?,
@@ -105,6 +121,7 @@ impl AppConfig {
             device_id: get("MYS_DEVICE_ID"),
             device_fp: get("MYS_DEVICE_FP"),
             device_account: None,
+            account: None,
         };
 
         // 手动指定 Cookie 时完全不使用已保存的账号，以免把甲账号的 UID 配给乙账号的 Cookie。
@@ -117,6 +134,7 @@ impl AppConfig {
 
         let account = saved_account()?.ok_or(ConfigError::NotLoggedIn)?;
         config.cookie = account.cookie();
+        config.account = Some(account.view());
         let saved_uid = |game_biz| account.game_uid(game_biz).map(str::to_owned);
         config.genshin_uid = config.genshin_uid.or_else(|| saved_uid(GENSHIN_BIZ));
         config.starrail_uid = config.starrail_uid.or_else(|| saved_uid(STARRAIL_BIZ));
@@ -127,6 +145,71 @@ impl AppConfig {
             config.device_account = Some(account.uid);
         }
         Ok(config)
+    }
+
+    pub fn uid(&self, game: Game) -> Option<&str> {
+        match game {
+            Game::Genshin => self.genshin_uid.as_deref(),
+            Game::StarRail => self.starrail_uid.as_deref(),
+        }
+    }
+
+    /// 同步某款游戏所用的角色。UID 由 `.env` 指定且不属于已保存的账号时，只有 UID 可知。
+    fn role(&self, game: Game) -> Option<GameRole> {
+        let uid = self.uid(game)?;
+        let game_biz = match game {
+            Game::Genshin => GENSHIN_BIZ,
+            Game::StarRail => STARRAIL_BIZ,
+        };
+        let mut saved = self.account.iter().flat_map(|account| &account.game_roles);
+        let role = saved.find(|role| role.game_biz == game_biz && role.game_uid == uid);
+        Some(role.cloned().unwrap_or_else(|| GameRole {
+            game_biz: game_biz.to_owned(),
+            game_uid: uid.to_owned(),
+            ..GameRole::default()
+        }))
+    }
+}
+
+/// 可安全展示的登录状态。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct AuthStatus {
+    pub logged_in: bool,
+    /// 扫码登录的米游社账号；使用手动指定的 Cookie 时没有账号信息，为 `None`。
+    pub account: Option<AccountView>,
+    /// 同步所用的原神角色，含 UID、昵称与区服；没有可用的 UID 时为 `None`。
+    pub genshin: Option<GameRole>,
+    /// 同步所用的星铁角色。
+    pub starrail: Option<GameRole>,
+}
+
+impl AuthStatus {
+    /// 读取本地的登录状态。不联网，因此并不知道凭证是否已被米游社作废。
+    pub fn load(store: &CredentialStore, env_file: &Path) -> Result<Self, ConfigError> {
+        match AppConfig::load(store, env_file) {
+            Ok(config) => Ok(config.into()),
+            Err(ConfigError::NotLoggedIn) => Ok(Self::default()),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn uid(&self, game: Game) -> Option<&str> {
+        let role = match game {
+            Game::Genshin => &self.genshin,
+            Game::StarRail => &self.starrail,
+        };
+        role.as_ref().map(|role| role.game_uid.as_str())
+    }
+}
+
+impl From<AppConfig> for AuthStatus {
+    fn from(config: AppConfig) -> Self {
+        Self {
+            logged_in: true,
+            genshin: config.role(Game::Genshin),
+            starrail: config.role(Game::StarRail),
+            account: config.account,
+        }
     }
 }
 
@@ -140,7 +223,7 @@ fn redact_dotenv_error(err: dotenvy::Error) -> ConfigError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::store_tests::account;
+    use crate::auth::store_tests::{TempStore, account};
 
     fn resolve(vars: &[(&str, &str)], saved: Option<MhyAccount>) -> Result<AppConfig, ConfigError> {
         AppConfig::resolve(
@@ -209,7 +292,51 @@ mod tests {
 
     #[test]
     fn missing_login_is_reported() {
-        assert!(matches!(resolve(&[], None), Err(ConfigError::NotLoggedIn)));
+        let err = resolve(&[], None).unwrap_err();
+        assert!(matches!(err, ConfigError::NotLoggedIn));
+        assert_eq!(err.code(), "NOT_LOGGED_IN");
+    }
+
+    #[test]
+    fn auth_status_describes_the_roles_in_use_without_secrets() {
+        let status = AuthStatus::from(resolve(&[], Some(account("1"))).unwrap());
+        assert!(status.logged_in);
+        assert_eq!(status.account, Some(account("1").view()));
+        let genshin = status.genshin.as_ref().unwrap();
+        assert_eq!((&*genshin.game_uid, genshin.level), ("500000001", 20));
+        assert_eq!(status.starrail.as_ref().unwrap().game_uid, "100000002");
+        let json = serde_json::to_string(&status).unwrap();
+        assert!(!json.contains("SECRET"), "{json}");
+
+        // 星铁的 UID 不能与原神的角色混淆；不属于该账号的 UID 只展示 UID 本身。
+        let vars = [("GENSHIN_UID", "100000002")];
+        let status = AuthStatus::from(resolve(&vars, Some(account("1"))).unwrap());
+        let genshin = status.genshin.unwrap();
+        assert_eq!((&*genshin.game_uid, genshin.level), ("100000002", 0));
+
+        let vars = [("MYS_COOKIE", "ltoken=x"), ("STARRAIL_UID", "100000003")];
+        let status = AuthStatus::from(resolve(&vars, Some(account("1"))).unwrap());
+        assert!(status.logged_in);
+        assert_eq!((status.account, status.genshin), (None, None));
+        assert_eq!(status.starrail.unwrap().game_uid, "100000003");
+    }
+
+    #[test]
+    fn env_file_is_read_only_from_the_given_path() {
+        let temp = TempStore::new();
+        temp.write_accounts(&[account("1")]);
+        let env_file = temp.path().with_file_name(".env");
+        let uid =
+            || AppConfig::load(&temp.store, &env_file).map(|config| config.starrail_uid.unwrap());
+        assert_eq!(uid().unwrap(), "100000002", ".env 不存在时使用已保存的角色");
+
+        std::fs::write(&env_file, "STARRAIL_UID=100000009").unwrap();
+        assert_eq!(uid().unwrap(), "100000009");
+
+        std::fs::write(&env_file, "MYS_COOKIE=ltuid=1; ltoken=top-secret").unwrap();
+        let err = uid().unwrap_err();
+        assert_eq!(err.code(), "ENV_FILE");
+        assert!(!err.to_string().contains("top-secret"));
     }
 
     #[test]
@@ -227,7 +354,7 @@ mod tests {
 
     #[test]
     fn env_example_template_parses() {
-        let vars = dotenvy::from_read_iter(include_bytes!("../.env.example").as_slice())
+        let vars = dotenvy::from_read_iter(include_bytes!("../../../.env.example").as_slice())
             .collect::<Result<HashMap<_, _>, _>>()
             .unwrap();
         for key in ["MYS_COOKIE", "GENSHIN_UID", "STARRAIL_UID"] {

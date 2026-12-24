@@ -7,7 +7,7 @@
 use std::{fs, path::Path, process::ExitCode, time::Duration};
 
 use anyhow::{Context, bail};
-use hoyo_box_tracker::{
+use hoyo_box_core::{
     auth::{AccountView, CredentialStore, DEFAULT_CREDENTIALS_PATH, MhyAuth, QrLoginStatus},
     fetcher::{GENSHIN_BIZ, STARRAIL_BIZ},
 };
@@ -15,13 +15,17 @@ use qrcode::{
     QrCode,
     render::{svg, unicode},
 };
-use tokio::time::{Instant, sleep};
+use tokio::time::sleep;
 use tracing_subscriber::EnvFilter;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// 一次扫码登录最长持续多久。
-const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
 const QR_IMAGE: &str = "data/qr_login.svg";
+
+/// 项目根目录。凭证与样本保存在其中的 `data/`，与桌面程序共用。
+fn project_root() -> &'static Path {
+    let core = Path::new(env!("CARGO_MANIFEST_DIR"));
+    core.ancestors().nth(2).unwrap_or(core)
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -32,7 +36,7 @@ async fn main() -> ExitCode {
         .with_writer(std::io::stderr)
         .init();
 
-    let image = Path::new(env!("CARGO_MANIFEST_DIR")).join(QR_IMAGE);
+    let image = project_root().join(QR_IMAGE);
     let result = run(&image).await;
     // 二维码含一次性登录票据，用完即删；文件可能尚未生成，忽略失败。
     let _ = fs::remove_file(&image);
@@ -47,17 +51,16 @@ async fn main() -> ExitCode {
 }
 
 async fn run(image: &Path) -> anyhow::Result<()> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let auth = MhyAuth::new(CredentialStore::new(root.join(DEFAULT_CREDENTIALS_PATH)))?;
+    let credentials = project_root().join(DEFAULT_CREDENTIALS_PATH);
+    let auth = MhyAuth::new(CredentialStore::new(credentials))?;
     // 先确认已有的凭证文件可读，避免扫码确认之后才发现无法保存。
     auth.store().active_account()?;
 
     let session = auth.create_qr_login().await.context("创建二维码失败")?;
     show_qr(session.url(), image)?;
 
-    let deadline = Instant::now() + LOGIN_TIMEOUT;
     let mut scanned = false;
-    while Instant::now() < deadline {
+    loop {
         sleep(POLL_INTERVAL).await;
         match auth.poll_qr_status(&session).await {
             Ok(QrLoginStatus::Init) => {}
@@ -76,7 +79,6 @@ async fn run(image: &Path) -> anyhow::Result<()> {
             Err(err) => return Err(err).context("查询扫码状态失败"),
         }
     }
-    bail!("等待扫码超时，请重新运行")
 }
 
 fn show_qr(url: &str, image: &Path) -> anyhow::Result<()> {

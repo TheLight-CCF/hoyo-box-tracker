@@ -7,16 +7,16 @@
 //! 隐私信息和未采集的项目一律填 `unknown`（接口不接受空值）。不要改成编造的手机型号或传感器
 //! 读数：那是在欺骗风控，也会与扫码登录时声明的 Windows 设备自相矛盾。
 
-use std::{
-    env, thread,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{env, thread};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{constants as c, data_str};
-use crate::fetcher::{FetchError, constants::SYS_VERSION};
+use crate::{
+    fetcher::{FetchError, constants::SYS_VERSION},
+    now_millis,
+};
 
 /// 本机的设备身份，在凭证文件中与账号的其他字段平铺存放。
 ///
@@ -147,14 +147,6 @@ fn pc_profile() -> Value {
         "gpuMemory": UNKNOWN,
         "isGpuMultiTread": UNKNOWN,
     })
-}
-
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

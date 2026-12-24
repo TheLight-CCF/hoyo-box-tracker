@@ -39,5 +39,7 @@ pub const DEVICE_FP_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// 二维码过期的返回码。
 pub const RETCODE_QR_EXPIRED: i64 = -3501;
+/// 一次扫码登录最长持续多久。服务端通常会更早让二维码过期。
+pub const QR_LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 pub const REQUEST_TIMEOUT_SECS: u64 = 10;

@@ -1,0 +1,41 @@
+//! 暴露给前端的 IPC 命令。这里只解析参数、调用核心库并整理返回值。
+
+mod auth;
+mod query;
+mod sync;
+#[cfg(test)]
+mod tests;
+
+use hoyo_box_core::models::Game;
+use tauri::{Builder, Runtime};
+
+use crate::{
+    error::{CommandError, CommandResult},
+    state::AppState,
+};
+
+/// 登记全局状态与全部命令。
+pub fn register<R: Runtime>(builder: Builder<R>, state: AppState) -> Builder<R> {
+    builder
+        .manage(state)
+        .invoke_handler(tauri::generate_handler![
+            auth::start_qr_login,
+            auth::poll_qr_login,
+            auth::get_auth_status,
+            auth::logout,
+            sync::sync_game,
+            query::get_box,
+            query::get_character_detail,
+            query::get_events,
+            query::export_ai_context,
+            query::get_status,
+        ])
+}
+
+/// 参数以字符串接收再自行解析：交给 Tauri 反序列化的话，失败时返回的不是结构化错误。
+fn parse_game(game: &str) -> CommandResult<Game> {
+    Game::ALL
+        .into_iter()
+        .find(|known| known.as_str() == game)
+        .ok_or_else(|| CommandError::InvalidGame(game.to_owned()))
+}

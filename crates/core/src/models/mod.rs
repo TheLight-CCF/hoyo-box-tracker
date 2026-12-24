@@ -7,7 +7,7 @@
 mod build;
 mod event;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use serde::{Deserialize, Serialize};
 
@@ -22,12 +22,24 @@ pub enum Game {
 }
 
 impl Game {
+    pub const ALL: [Self; 2] = [Self::Genshin, Self::StarRail];
+
     /// 与序列化结果一致的标识，也是数据库中的取值。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Genshin => "genshin",
             Self::StarRail => "starrail",
         }
+    }
+}
+
+/// 面向用户的中文名称。
+impl fmt::Display for Game {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Genshin => "原神",
+            Self::StarRail => "星穹铁道",
+        })
     }
 }
 
@@ -77,7 +89,7 @@ mod tests {
 
     #[test]
     fn game_identifier_matches_serialization() {
-        for game in [Game::Genshin, Game::StarRail] {
+        for game in Game::ALL {
             assert_eq!(serde_json::to_value(game).unwrap(), game.as_str());
         }
     }

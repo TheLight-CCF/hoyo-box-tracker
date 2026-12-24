@@ -1,0 +1,417 @@
+//! 通过 Tauri 的模拟运行时调用真实登记的命令，核对前端实际收到的 JSON。全程离线。
+
+use std::{collections::BTreeMap, env, fs, path::PathBuf, thread};
+
+use hoyo_box_core::{
+    fetcher::FetchError,
+    models::{
+        AccountSnapshot, BuildDetail, Character, Equip, EquipSet, Game, GenshinBuild, Stat, Talent,
+        WeaponInfo,
+    },
+    sync::SyncError,
+};
+use serde_json::{Value, json};
+use tauri::{
+    App, Manager, WebviewWindow, WebviewWindowBuilder,
+    ipc::{CallbackFn, InvokeBody},
+    test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context, noop_assets},
+    webview::InvokeRequest,
+};
+
+use super::{register, sync::sync};
+use crate::state::AppState;
+
+const UID: &str = "100000001";
+const FURINA: u32 = 10_000_089;
+
+/// 使用临时数据目录的程序，测试结束后自动删除。
+struct TestApp {
+    app: App<MockRuntime>,
+    window: WebviewWindow<MockRuntime>,
+    root: PathBuf,
+}
+
+impl TestApp {
+    fn new() -> Self {
+        let root = env::temp_dir().join(format!("hoyo-box-ipc-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("data")).unwrap();
+        let app = register(mock_builder(), AppState::new(&root).unwrap())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        Self { app, window, root }
+    }
+
+    /// 写入一份带有明文凭证的登录信息，绑定了原神角色，没有绑定星铁。
+    fn log_in(self) -> Self {
+        let credentials = json!({
+            "active_uid": "1",
+            "mhy_accounts": [{
+                "uid": "1", "name": "旅行者", "server_type": "official", "note": "",
+                "stoken": "v2_SECRET-stoken", "mid": "SECRETmid_mhy",
+                "cookie_token": "v2_SECRET-cookie", "ltoken": "v2_SECRET-ltoken",
+                "device_id": "device-1",
+                "game_roles": [{
+                    "game_biz": "hk4e_cn", "region": "cn_gf01", "region_name": "天空岛",
+                    "game_uid": UID, "nickname": "荧", "level": 60, "is_chosen": true
+                }]
+            }]
+        });
+        fs::write(self.credentials(), credentials.to_string()).unwrap();
+        self
+    }
+
+    fn credentials(&self) -> PathBuf {
+        self.root.join("data/credentials.json")
+    }
+
+    fn state(&self) -> &AppState {
+        self.app.state::<AppState>().inner()
+    }
+
+    /// 模拟前端的 `invoke`：成功与失败都以前端收到的 JSON 表示。
+    fn invoke(&self, cmd: &str, args: Value) -> Result<Value, Value> {
+        let request = InvokeRequest {
+            cmd: cmd.to_owned(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: "http://tauri.localhost".parse().unwrap(),
+            body: InvokeBody::Json(args),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_owned(),
+        };
+        get_ipc_response(&self.window, request).map(|body| body.deserialize().unwrap())
+    }
+
+    fn ok(&self, cmd: &str, args: Value) -> Value {
+        self.invoke(cmd, args)
+            .unwrap_or_else(|err| panic!("{cmd} 失败：{err}"))
+    }
+
+    fn error_code(&self, cmd: &str, args: Value) -> String {
+        let err = self.invoke(cmd, args).unwrap_err();
+        assert!(!err["message"].as_str().unwrap().is_empty(), "{err}");
+        err["code"].as_str().unwrap().to_owned()
+    }
+
+    /// 以给定的拉取结果走完一次同步。
+    async fn sync(
+        &self,
+        game: Game,
+        fetched: Result<AccountSnapshot, SyncError>,
+    ) -> Result<Value, Value> {
+        sync(self.state(), game, async { fetched })
+            .await
+            .map(|result| json!(result))
+            .map_err(|err| json!(err))
+    }
+}
+
+impl Drop for TestApp {
+    fn drop(&mut self) {
+        self.state().close_db();
+        let removed = fs::remove_dir_all(&self.root);
+        assert!(removed.is_ok() || thread::panicking(), "{removed:?}");
+    }
+}
+
+/// 只有芙宁娜一名角色的快照。
+fn snapshot(uid: &str, fetched_at: i64, rank: u32) -> AccountSnapshot {
+    let stat = |name: &str, value: &str| Stat {
+        name: name.to_owned(),
+        value: value.to_owned(),
+        ..Stat::default()
+    };
+    let artifacts = (1..=4)
+        .map(|pos| Equip {
+            pos,
+            name: format!("部件{pos}"),
+            level: 20,
+            set: Some(EquipSet {
+                id: 1,
+                name: "黄金剧团".to_owned(),
+            }),
+            main_stat: stat("生命值", "4780"),
+            sub_stats: vec![stat("暴击率", "3.9%")],
+            ..Equip::default()
+        })
+        .collect();
+    let talent = |kind: &str, level, bonus| Talent {
+        kind: kind.to_owned(),
+        level,
+        bonus,
+    };
+    let character = Character {
+        id: FURINA,
+        name: "芙宁娜".to_owned(),
+        rarity: 5,
+        element: "Hydro".to_owned(),
+        level: 90,
+        rank,
+        weapon_info: Some(WeaponInfo {
+            id: 11_513,
+            name: "静水流涌之辉".to_owned(),
+            rarity: 5,
+            level: 90,
+            refinement: 1,
+        }),
+        build_hash: format!("hash-{rank}"),
+        detail: BuildDetail::Genshin(GenshinBuild {
+            talents: vec![talent("普通攻击", 1, 0), talent("元素战技", 9, 3)],
+            artifacts,
+            panel: vec![stat("生命值上限", "38012")],
+        }),
+    };
+    AccountSnapshot {
+        game: Game::Genshin,
+        uid: uid.to_owned(),
+        fetched_at,
+        characters: BTreeMap::from([(FURINA, character)]),
+    }
+}
+
+#[tokio::test]
+async fn synced_data_is_available_through_every_query() {
+    let app = TestApp::new().log_in();
+    let status = app.ok("get_status", json!({}));
+    assert_eq!(status["genshin"]["last_synced_at"], Value::Null);
+    assert_eq!(status["genshin"]["cooldown_secs"], 0);
+
+    // 首次同步是基线。
+    let result = app.sync(Game::Genshin, Ok(snapshot(UID, 1000, 2))).await;
+    assert_eq!(
+        result.unwrap(),
+        json!({ "status": "ok", "synced_at": 1000, "new_snapshot": true, "events": [] })
+    );
+    // 冷却中：不执行拉取，返回剩余秒数。
+    let err = sync(app.state(), Game::Genshin, async {
+        panic!("冷却期间不应拉取")
+    })
+    .await
+    .unwrap_err();
+    let err = json!(err);
+    assert_eq!(err["code"], "SYNC_COOLDOWN");
+    assert!((59..=60).contains(&err["retry_after_secs"].as_u64().unwrap()));
+    assert_eq!(err["retcode"], Value::Null);
+    let status = app.ok("get_status", json!({}));
+    assert!(status["genshin"]["cooldown_secs"].as_u64().unwrap() >= 59);
+    assert_eq!(status["starrail"]["cooldown_secs"], 0);
+
+    // 直接写库，相当于冷却结束后又同步了一次。
+    app.state()
+        .with_db(|db| db.record(snapshot(UID, 2000, 3)))
+        .unwrap();
+
+    let view = app.ok("get_box", json!({ "game": "genshin" }));
+    assert_eq!(
+        (&view["uid"], &view["synced_at"]),
+        (&json!(UID), &json!(2000))
+    );
+    let summary = &view["characters"][0];
+    assert_eq!(summary["name"], "芙宁娜");
+    assert_eq!(summary["rank"], 3);
+    assert_eq!(summary["sets"], json!([{ "name": "黄金剧团", "count": 4 }]));
+    assert_eq!(summary["weapon_info"]["refinement"], 1);
+
+    let args = json!({ "game": "genshin", "char_id": FURINA });
+    let detail = app.ok("get_character_detail", args);
+    assert_eq!(detail, json!(snapshot(UID, 0, 3).characters[&FURINA]));
+    // 天赋同时保留投入等级与命座加成。
+    assert_eq!(
+        detail["detail"]["talents"][1],
+        json!({ "kind": "元素战技", "level": 9, "bonus": 3 })
+    );
+    assert_eq!(detail["detail"]["game"], "genshin");
+    assert_eq!(
+        detail["detail"]["artifacts"][0]["main_stat"]["value"],
+        "4780"
+    );
+    assert_eq!(detail["detail"]["panel"][0]["value"], "38012");
+
+    let events = app.ok("get_events", json!({ "game": "genshin", "limit": 10 }));
+    assert_eq!(events.as_array().unwrap().len(), 1);
+    assert_eq!(events[0]["event_type"], "RANK_UP");
+    assert_eq!(events[0]["summary"], "芙宁娜 命座 2 → 3");
+    assert_eq!(events[0]["fetched_at"], 2000);
+    let none = app.ok("get_events", json!({ "game": "genshin", "limit": 0 }));
+    assert_eq!(none, json!([]));
+
+    let context = app.ok("export_ai_context", json!({ "game": "genshin" }));
+    let context: Value = serde_json::from_str(context.as_str().unwrap()).unwrap();
+    assert_eq!(
+        context["rows"],
+        json!([[
+            "芙宁娜",
+            "Hydro",
+            90,
+            3,
+            "静水流涌之辉",
+            1,
+            "黄金剧团×4",
+            "生命38012"
+        ]])
+    );
+
+    let status = app.ok("get_status", json!({}));
+    assert_eq!(status["genshin"]["last_synced_at"], 2000);
+    assert_eq!(status["starrail"]["last_synced_at"], Value::Null);
+    assert_eq!(status["db"]["snapshots"], 2);
+    assert_eq!(status["db"]["events"], 1);
+}
+
+#[tokio::test]
+async fn failed_fetch_is_reported_and_does_not_start_the_cooldown() {
+    let app = TestApp::new().log_in();
+    let rejected = || {
+        Err(SyncError::Fetch(FetchError::VerificationRequired {
+            retcode: 1034,
+            message: "m".to_owned(),
+        }))
+    };
+    let err = app.sync(Game::Genshin, rejected()).await.unwrap_err();
+    assert_eq!(err["code"], "VERIFICATION_REQUIRED");
+    assert_eq!(err["retcode"], 1034);
+    assert_eq!(err["retry_after_secs"], Value::Null);
+
+    let status = app.ok("get_status", json!({}));
+    assert_eq!(status["genshin"]["cooldown_secs"], 0);
+    assert_eq!(status["db"]["snapshots"], 0);
+    app.sync(Game::Genshin, Ok(snapshot(UID, 1, 0)))
+        .await
+        .unwrap();
+}
+
+#[test]
+fn frontend_never_receives_credentials() {
+    let app = TestApp::new().log_in();
+    let auth = app.ok("get_auth_status", json!({}));
+    assert_eq!(auth["logged_in"], true);
+    assert_eq!(auth["account"]["name"], "旅行者");
+    assert_eq!(auth["genshin"]["game_uid"], UID);
+    assert_eq!(auth["genshin"]["nickname"], "荧");
+    assert_eq!(auth["genshin"]["region_name"], "天空岛");
+    assert_eq!(auth["starrail"], Value::Null);
+    let status = app.ok("get_status", json!({}));
+    assert_eq!(status["auth"], auth);
+    for response in [auth, status] {
+        assert!(!response.to_string().contains("SECRET"), "{response}");
+    }
+
+    // 凭证文件损坏时，错误信息同样不能带出内容，并且可以通过退出登录恢复。
+    fs::write(app.credentials(), r#"{"mhy_accounts": "v2_SECRET"}"#).unwrap();
+    let err = app.invoke("get_auth_status", json!({})).unwrap_err();
+    assert_eq!(err["code"], "CREDENTIAL_STORE");
+    assert!(!err.to_string().contains("SECRET"), "{err}");
+    app.ok("logout", json!({}));
+    assert_eq!(app.ok("get_auth_status", json!({}))["logged_in"], false);
+}
+
+#[test]
+fn logout_deletes_credentials_but_keeps_local_data() {
+    let app = TestApp::new().log_in();
+    app.state()
+        .with_db(|db| db.record(snapshot(UID, 1000, 2)))
+        .unwrap();
+    assert_eq!(app.ok("logout", json!({})), Value::Null);
+    assert!(!app.credentials().exists());
+    app.ok("logout", json!({}));
+
+    let status = app.ok("get_status", json!({}));
+    assert_eq!(
+        status["auth"],
+        json!({ "logged_in": false, "account": null, "genshin": null, "starrail": null })
+    );
+    // 未登录时展示最近同步过的账号。
+    assert_eq!(status["genshin"]["last_synced_at"], 1000);
+    let view = app.ok("get_box", json!({ "game": "genshin" }));
+    assert_eq!(view["uid"], UID);
+    assert_eq!(view["characters"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn another_account_never_sees_data_of_the_previous_one() {
+    let app = TestApp::new().log_in();
+    app.state()
+        .with_db(|db| db.record(snapshot("100000009", 1000, 2)))
+        .unwrap();
+    let empty = json!({ "game": "genshin", "uid": null, "synced_at": null, "characters": [] });
+    assert_eq!(app.ok("get_box", json!({ "game": "genshin" })), empty);
+    let events = app.ok("get_events", json!({ "game": "genshin", "limit": 10 }));
+    assert_eq!(events, json!([]));
+}
+
+#[test]
+fn every_failure_is_a_structured_error() {
+    let app = TestApp::new();
+    for (cmd, args, code) in [
+        ("sync_game", json!({ "game": "zzz" }), "INVALID_GAME"),
+        ("sync_game", json!({ "game": "genshin" }), "NOT_LOGGED_IN"),
+        ("get_box", json!({ "game": "all" }), "INVALID_GAME"),
+        (
+            "get_character_detail",
+            json!({ "game": "genshin", "char_id": 1 }),
+            "NO_SNAPSHOT",
+        ),
+        (
+            "export_ai_context",
+            json!({ "game": "starrail" }),
+            "NO_SNAPSHOT",
+        ),
+        (
+            "poll_qr_login",
+            json!({ "ticket": "unknown" }),
+            "QR_LOGIN_NOT_FOUND",
+        ),
+    ] {
+        assert_eq!(app.error_code(cmd, args), code, "{cmd}");
+    }
+
+    app.state()
+        .with_db(|db| db.record(snapshot(UID, 1, 0)))
+        .unwrap();
+    let args = json!({ "game": "genshin", "char_id": 1 });
+    assert_eq!(
+        app.error_code("get_character_detail", args),
+        "CHARACTER_NOT_FOUND"
+    );
+}
+
+/// `all` 中各游戏的失败记录在各自的结果里，不会使整条命令失败。
+#[test]
+fn syncing_all_reports_each_game_separately() {
+    let app = TestApp::new();
+    let reports = app.ok("sync_game", json!({ "game": "all" }));
+    for (report, game) in reports.as_array().unwrap().iter().zip(Game::ALL) {
+        assert_eq!(report["game"], json!(game));
+        assert_eq!(report["status"], "failed");
+        assert_eq!(report["error"]["code"], "NOT_LOGGED_IN");
+    }
+    assert_eq!(reports.as_array().unwrap().len(), 2);
+}
+
+/// 数据库打不开时程序仍可使用，也不会白白向米游社发出请求；修复后无需重启。
+#[tokio::test]
+async fn unusable_database_is_reported_and_recoverable() {
+    let app = TestApp::new();
+    let path = app.root.join("data/tracker.db");
+    fs::write(
+        &path,
+        "这不是数据库文件，只是一段足够长的普通文本。".repeat(50),
+    )
+    .unwrap();
+    assert_eq!(app.error_code("get_status", json!({})), "DATABASE_ERROR");
+    assert_eq!(app.ok("get_auth_status", json!({}))["logged_in"], false);
+    let err = sync(app.state(), Game::Genshin, async {
+        panic!("数据库不可用时不应拉取")
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), "DATABASE_ERROR");
+
+    fs::remove_file(&path).unwrap();
+    let status = app.ok("get_status", json!({}));
+    assert_eq!(status["db"]["snapshots"], 0);
+    assert_eq!(status["genshin"]["cooldown_secs"], 0);
+}
