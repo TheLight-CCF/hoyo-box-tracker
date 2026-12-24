@@ -9,9 +9,15 @@ data/
 *.db-shm
 *.db-wal
 *.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-*
 
 # 构建产物
 target/
 src-tauri/gen/
 *.exe
 *.pdb
+
+# 仅供本机使用的开发笔记
+CLAUDE.md
