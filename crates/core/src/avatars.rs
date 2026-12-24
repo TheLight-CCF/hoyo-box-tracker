@@ -17,7 +17,7 @@ use crate::{
     models::{AccountSnapshot, Game},
 };
 
-/// 相对于项目 / 程序目录的默认缓存位置。
+/// 相对于 [`crate::paths::app_root`] 的默认缓存位置。
 pub const DEFAULT_AVATAR_DIR: &str = "data/avatars";
 
 const USER_AGENT: &str = concat!("hoyo-box-tracker/", env!("CARGO_PKG_VERSION"));

@@ -15,7 +15,7 @@ use crate::{
     models::{AccountSnapshot, DiffEvent, Game},
 };
 
-/// 相对于项目 / 程序目录的默认数据库位置。
+/// 相对于 [`crate::paths::app_root`] 的默认数据库位置。
 pub const DEFAULT_DB_PATH: &str = "data/tracker.db";
 
 const SCHEMA: &str = "

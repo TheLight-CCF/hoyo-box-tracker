@@ -15,6 +15,7 @@ data/
 
 # 构建产物
 target/
+dist-release/
 src-tauri/gen/
 *.exe
 *.pdb

@@ -10,9 +10,10 @@ mod state;
 
 use std::{error::Error, io, process::ExitCode};
 
+use hoyo_box_core::paths::app_root;
 use tracing_subscriber::EnvFilter;
 
-use crate::state::{AppState, app_root};
+use crate::state::AppState;
 
 fn main() -> ExitCode {
     tracing_subscriber::fmt()

@@ -1,7 +1,6 @@
 //! 由 `tauri::State` 管理的全局状态。
 
 use std::{
-    env, io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -30,7 +29,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// `root` 是 `data/` 与 `.env` 所在的目录，见 [`app_root`]。
+    /// `root` 是 `data/` 与 `.env` 所在的目录，见 [`hoyo_box_core::paths::app_root`]。
     pub fn new(root: &Path) -> Result<Self, AuthError> {
         let store = CredentialStore::new(root.join(DEFAULT_CREDENTIALS_PATH));
         Ok(Self {
@@ -113,34 +112,4 @@ pub fn local_uid(db: &Database, auth: &AuthStatus, game: Game) -> Result<Option<
 /// 获取锁。持锁期间的 panic 不会留下不一致的状态，因此忽略锁中毒。
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// `data/` 与 `.env` 所在的目录。
-///
-/// 通常就是程序所在的目录，整个文件夹可以随意移动。从源码的 `target/` 中运行时则是项目根目录：
-/// 既能与命令行示例共用数据，也避免数据被 `cargo clean` 删除。
-pub fn app_root() -> io::Result<PathBuf> {
-    Ok(root_of(&env::current_exe()?).to_owned())
-}
-
-fn root_of(exe: &Path) -> &Path {
-    let dir = exe.parent().unwrap_or(exe);
-    dir.ancestors()
-        .find(|dir| dir.join("src-tauri/tauri.conf.json").is_file())
-        .unwrap_or(dir)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn data_lives_next_to_the_program_or_in_the_project_root() {
-        let project = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        for exe in ["target/debug/app.exe", "target/release/app.exe"] {
-            assert_eq!(root_of(&project.join(exe)), project);
-        }
-        let portable = env::temp_dir().join("Hoyo Box");
-        assert_eq!(root_of(&portable.join("app.exe")), portable);
-    }
 }

@@ -8,6 +8,46 @@
 
 数据只保存在本机。程序不会在后台联网，只有点击「同步」或「扫码登录」时才会访问米游社。
 
+## 下载与安装
+
+在 GitHub Releases 中提供两种版本，功能相同，区别只在于安装方式与数据位置：
+
+| | 便携版 | 安装版 |
+| --- | --- | --- |
+| 文件 | `hoyo-box-tracker-v<版本>-windows-x64-portable.zip` | `hoyo-box-tracker-v<版本>-windows-x64-setup.exe` |
+| 使用方式 | 解压到任意可写的文件夹，运行 `hoyo-box-tracker.exe` | 按中文向导安装，可选择安装目录，并在完成页选择是否创建桌面快捷方式 |
+| 数据位置 | 程序旁边的 `data/` | `%APPDATA%\hoyo-box-tracker\data\` |
+| 升级 | 用新版的文件覆盖旧文件，保留 `data/` | 直接运行新版安装程序，数据不受影响 |
+| 卸载 | 删除整个文件夹 | 在 Windows 设置中卸载，默认保留数据；勾选「删除应用程序数据」则一并删除 |
+
+- 便携版靠程序旁边的空文件 `.portable` 识别，**不要删除它**，否则程序会改用安装版的数据位置。便携版不要放在 `C:\Program Files` 等没有写入权限的目录。
+- 安装程序可以只为当前用户安装，也可以为所有用户安装；使用管理员账户运行时会请求管理员权限。
+- 两种版本都需要 WebView2 运行时。Windows 11 自带；缺少时安装版会自动下载，便携版需要自行安装。
+- 程序没有代码签名，首次运行时 Windows SmartScreen 可能会拦截，需要点击「更多信息」→「仍要运行」。
+
+## 数据存放在哪里
+
+首次使用时自动创建 `data/`：
+
+| 运行方式 | `data/` 所在的目录 |
+| --- | --- |
+| 便携版 | 程序所在的文件夹 |
+| 安装版 | `%APPDATA%\hoyo-box-tracker\` |
+| 从源码运行 | 项目根目录 |
+
+| 路径 | 内容 |
+| --- | --- |
+| `data/tracker.db` | 角色快照与变更记录（SQLite） |
+| `data/credentials.json` | 米游社登录凭证，**明文保存** |
+| `data/avatars/` | 角色头像缓存，删除后会在下次同步时重新下载 |
+
+- **搬家或备份**：先关闭程序，再复制 `data/`。便携版直接复制整个文件夹即可，注意带上 `.portable`。
+- **在两种版本之间切换**：关闭程序后，把 `data/` 复制到另一种版本的对应目录。
+- **分享程序**：只分享下载到的原始文件，不要分享用过的便携版文件夹。`data/credentials.json` 等同于登录状态，不要交给别人。
+- **从源码目录运行**：`target/` 中的程序改用项目根目录的 `data/`，因此开发版与构建出的程序共用数据，`cargo clean` 也不会删除它。
+
+界面自身的缓存位于 `%LOCALAPPDATA%\local.hoyo-box-tracker`，不含账号数据，可以随时删除。
+
 ## 从源码运行
 
 需要 Rust（MSVC 工具链）与 WebView2 运行时（Windows 11 自带）。界面是原生 JavaScript 与 CSS，不需要 Node.js 或打包步骤。
@@ -16,7 +56,7 @@
 cargo run -p hoyo-box-tracker
 ```
 
-## 构建独立程序
+## 构建
 
 首次构建前安装 Tauri 命令行工具：
 
@@ -24,27 +64,19 @@ cargo run -p hoyo-box-tracker
 cargo install tauri-cli --version "^2" --locked
 ```
 
+只构建程序，产物是 `target/release/hoyo-box-tracker.exe`：
+
 ```powershell
 cargo tauri build --no-bundle
 ```
 
-产物是 `target/release/hoyo-box-tracker.exe`，无需安装，可以复制到任意文件夹运行。
+单独复制这个 `.exe` 时会使用安装版的数据位置；要改为便携版，在它旁边新建一个名为 `.portable` 的空文件。
 
-## 数据存放在哪里
+构建发布用的便携版与安装版，输出到 `dist-release/`。版本号取自 `Cargo.toml`，首次运行时会下载 NSIS：
 
-数据都在程序旁边的 `data/` 中，首次使用时自动创建：
-
-| 路径 | 内容 |
-| --- | --- |
-| `data/tracker.db` | 角色快照与变更记录（SQLite） |
-| `data/credentials.json` | 米游社登录凭证，**明文保存** |
-| `data/avatars/` | 角色头像缓存，删除后会在下次同步时重新下载 |
-
-- **搬家或备份**：先关闭程序，再把 `.exe` 与 `data/` 一起复制。只复制 `.exe` 会从空白数据开始。
-- **分享程序**：只发送 `.exe`。`data/credentials.json` 等同于登录状态，不要交给别人。
-- **从源码目录运行**：`target/` 中的程序改用项目根目录的 `data/`，因此开发版与构建出的程序共用数据，`cargo clean` 也不会删除它。
-
-界面自身的缓存位于 `%LOCALAPPDATA%\local.hoyo-box-tracker`，不含账号数据，可以随时删除。
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/package-release.ps1
+```
 
 ## 测试
 

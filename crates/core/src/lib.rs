@@ -9,6 +9,7 @@ pub mod db;
 pub mod engine;
 pub mod fetcher;
 pub mod models;
+pub mod paths;
 pub mod sync;
 
 /// 当前的毫秒时间戳。

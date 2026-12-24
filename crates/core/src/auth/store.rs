@@ -19,7 +19,7 @@ use thiserror::Error;
 use super::device::Device;
 use crate::{config::Cookie, fetcher::GameRole};
 
-/// 相对于项目 / 程序目录的默认凭证文件位置。
+/// 相对于 [`crate::paths::app_root`] 的默认凭证文件位置。
 pub const DEFAULT_CREDENTIALS_PATH: &str = "data/credentials.json";
 
 /// 错误信息不包含文件内容，避免泄露凭证。
