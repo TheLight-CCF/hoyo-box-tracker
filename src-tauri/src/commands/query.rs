@@ -7,7 +7,7 @@ use hoyo_box_core::{
     models::{AccountSnapshot, Character, Game},
 };
 use serde::Serialize;
-use tauri::State;
+use tauri::{State, ipc::Response};
 
 use super::parse_game;
 use crate::{
@@ -68,6 +68,17 @@ pub fn get_character_detail(
         .characters
         .remove(&char_id)
         .ok_or(CommandError::CharacterNotFound(char_id))
+}
+
+/// 本地缓存的角色头像，内容是 PNG 图片的原始字节；尚未下载时为空。
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn get_avatar(
+    state: State<'_, AppState>,
+    game: String,
+    char_id: u32,
+) -> CommandResult<Response> {
+    let image = state.avatars.read(parse_game(&game)?, char_id);
+    Ok(Response::new(image.unwrap_or_default()))
 }
 
 /// 历史变更事件，由新到旧，最多 `limit` 条。

@@ -59,6 +59,8 @@ struct RawCharacter {
     #[serde(default, deserialize_with = "lenient")]
     rarity: u32,
     #[serde(default, deserialize_with = "lenient")]
+    icon: String,
+    #[serde(default, deserialize_with = "lenient")]
     properties: Vec<RawProperty>,
 }
 
@@ -122,6 +124,7 @@ fn character(raw: RawCharacter, names: &PropertyNames) -> Character {
         name: raw.name,
         rarity: raw.rarity,
         element: raw.element,
+        icon: raw.icon,
         level: raw.level,
         rank: raw.rank,
         weapon_info: raw.equip.map(|light_cone| WeaponInfo {
@@ -231,6 +234,7 @@ mod tests {
             assert_eq!(character.id, id);
             assert_eq!(*name, entry["name"]);
             assert_eq!(character.element, entry["element"], "{name}");
+            assert_eq!(character.icon, entry["icon"], "{name}");
             assert_eq!(character.rarity, entry["rarity"], "{name}");
             assert_eq!(character.level, entry["level"], "{name}");
             assert_eq!(character.rank, entry["rank"], "{name}");
@@ -260,20 +264,13 @@ mod tests {
                     assert_eq!(relic.name, raw_relic["name"], "{name}");
                     assert_eq!(relic.level, raw_relic["level"], "{name}");
                     assert_eq!(relic.main_stat.value, raw_relic["main_property"]["value"]);
-                    let unlocked = raw_relic["properties"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .filter(|property| property["is_preview"] == false);
-                    assert!(
-                        relic
-                            .sub_stats
-                            .iter()
-                            .map(|stat| &stat.value)
-                            .eq(unlocked.map(|property| &property["value"])),
-                        "{name} 的「{}」副词条不符",
-                        relic.name
-                    );
+                    let properties = raw_relic["properties"].as_array().unwrap();
+                    assert_eq!(relic.sub_stats.len(), properties.len(), "{name}");
+                    for (stat, property) in relic.sub_stats.iter().zip(properties) {
+                        assert_eq!(stat.value, property["value"], "{name}");
+                        assert_eq!(stat.times.unwrap(), property["times"], "{name}");
+                        assert_eq!(stat.is_preview, property["is_preview"], "{name}");
+                    }
                 }
             }
 
@@ -366,14 +363,16 @@ mod tests {
     }
 
     #[test]
-    fn locked_preview_affixes_are_left_out() {
+    fn locked_preview_affixes_are_marked() {
         let mut entry = samples::starrail_entry();
         entry["relics"][0]["properties"][1]["is_preview"] = json!(true);
         let character = convert(entry);
-        let sub_stats = &build(&character).relics[0].sub_stats;
-        assert_eq!(sub_stats.len(), 1);
-        assert_eq!(sub_stats[0].property_type, 59);
-        assert_eq!(sub_stats[0].times, Some(3));
+        let sub_stats: Vec<_> = build(&character).relics[0]
+            .sub_stats
+            .iter()
+            .map(|stat| (stat.property_type, stat.times, stat.is_preview))
+            .collect();
+        assert_eq!(sub_stats, [(59, Some(3), false), (51, Some(1), true)]);
     }
 
     #[test]

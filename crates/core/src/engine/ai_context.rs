@@ -16,13 +16,19 @@ use crate::models::{AccountSnapshot, BuildDetail, Character, Game, Stat};
 /// token。只保留与配队有关的内容，不含 UID、昵称等账号信息。
 pub fn ai_context(snapshot: &AccountSnapshot) -> String {
     let terms = Terms::of(snapshot.game);
-    let naming = match snapshot.game {
-        Game::Genshin => "",
-        // 接口不返回星铁的套装名。
-        Game::StarRail => "，并以部件名的前缀代表，如「铁骑」指「荡除蠹灾的铁骑」",
+    let (talents, naming) = match snapshot.game {
+        Game::Genshin => ("普攻/战技/爆发", ""),
+        Game::StarRail => (
+            "普攻/战技/终结技/天赋，第 5 项起为欢愉技或忆灵技/忆灵天赋",
+            // 接口不返回星铁的套装名。
+            "，并以部件名的前缀代表，如「铁骑」指「荡除蠹灾的铁骑」",
+        ),
     };
     let note = format!(
-        "{equip}只列出凑齐 2 件以上的套装{naming}；未装备{equip}的角色省略面板",
+        "{talent}依次为{talents}，是投入的等级，不含{rank}加成；\
+         {equip}只列出凑齐 2 件以上的套装{naming}；未装备{equip}的角色省略面板",
+        talent = terms.talent,
+        rank = terms.rank,
         equip = terms.equip
     );
     let rows: Vec<_> = most_built_first(snapshot).into_iter().map(row).collect();
@@ -30,7 +36,8 @@ pub fn ai_context(snapshot: &AccountSnapshot) -> String {
         "game": snapshot.game.to_string(),
         "note": note,
         "columns": [
-            "角色", "元素", "等级", terms.rank, terms.weapon, terms.refinement, terms.equip, "面板"
+            "角色", terms.element, "等级", terms.rank, terms.talent,
+            terms.weapon, terms.refinement, terms.equip, "面板"
         ],
         "rows": rows,
     })
@@ -42,14 +49,42 @@ fn row(character: &Character) -> Value {
     json!([
         character.name,
         // 旅行者、开拓者等角色有多种元素，仅凭名字无法区分。
-        character.element,
+        element_name(&character.element),
         character.level,
         character.rank,
+        talents(&character.detail),
         weapon.map(|weapon| &weapon.name),
         weapon.map(|weapon| weapon.refinement),
         equips(&character.detail),
         panel(&character.detail),
     ])
+}
+
+/// 元素 / 属性的中文名，未知的沿用接口原文。两款游戏的标识没有重复。
+fn element_name(element: &str) -> &str {
+    match element {
+        "Pyro" | "fire" => "火",
+        "Hydro" => "水",
+        "Anemo" | "wind" => "风",
+        "Electro" | "lightning" => "雷",
+        "Dendro" => "草",
+        "Cryo" | "ice" => "冰",
+        "Geo" => "岩",
+        "physical" => "物理",
+        "quantum" => "量子",
+        "imaginary" => "虚数",
+        other => other,
+    }
+}
+
+/// 各项天赋 / 行迹投入的等级，如「9/9/10」。
+fn talents(detail: &BuildDetail) -> String {
+    let levels: Vec<_> = detail
+        .talents()
+        .iter()
+        .map(|talent| talent.level.to_string())
+        .collect();
+    levels.join("/")
 }
 
 /// 如「黄金剧团×4」「追忆之注连×2+角斗士的终幕礼×2」；没有凑齐套装时为「散件×5」。
@@ -151,13 +186,15 @@ mod tests {
             ai_context(&snapshot),
             concat!(
                 r#"{"game":"星穹铁道","#,
-                r#""note":"遗器只列出凑齐 2 件以上的套装，并以部件名的前缀代表，"#,
+                r#""note":"行迹依次为普攻/战技/终结技/天赋，第 5 项起为欢愉技或忆灵技/忆灵天赋，"#,
+                r#"是投入的等级，不含星魂加成；"#,
+                r#"遗器只列出凑齐 2 件以上的套装，并以部件名的前缀代表，"#,
                 r#"如「铁骑」指「荡除蠹灾的铁骑」；未装备遗器的角色省略面板","#,
-                r#""columns":["角色","元素","等级","星魂","光锥","叠影","遗器","面板"],"#,
+                r#""columns":["角色","属性","等级","星魂","行迹","光锥","叠影","遗器","面板"],"#,
                 r#""rows":["#,
-                r#"["流萤","fire",70,1,"梦应归于何处",1,"铁骑×2","#,
+                r#"["流萤","火",70,1,"4/8/8/8","梦应归于何处",1,"铁骑×2","#,
                 r#""生命3945 暴击率19.9% 暴伤207% 火伤38.8%"],"#,
-                r#"["三月七","ice",20,1,null,null,"",""]]}"#
+                r#"["三月七","冰",20,1,"4/8/8/8",null,null,"",""]]}"#
             )
         );
     }
@@ -182,10 +219,32 @@ mod tests {
             for row in rows {
                 let row = row.as_array().unwrap();
                 assert_eq!(row.len(), columns.len());
+                let element = row[1].as_str().unwrap();
+                assert!(!element.is_ascii(), "元素应为中文：{row:?}");
+                let levels = row[4].as_str().unwrap().split('/');
+                assert!(levels.clone().count() >= 3, "{row:?}");
+                for level in levels {
+                    assert!((1..=10).contains(&level.parse().unwrap()), "{row:?}");
+                }
                 // 装备与面板要么都有，要么都省略。
-                assert_eq!(row[6] == "", row[7] == "", "{row:?}");
+                assert_eq!(row[7] == "", row[8] == "", "{row:?}");
             }
         }
+    }
+
+    #[test]
+    fn talents_are_invested_levels_without_constellation_bonus() {
+        let mut entry = samples::genshin_entry();
+        entry["constellations"][0]["is_actived"] = json!(true);
+        entry["skills"][2]["level"] = json!(11);
+        entry["base"]["element"] = json!("NewElement");
+        let raw = samples::genshin_raw(vec![entry]);
+        let snapshot = convert_genshin(&raw, samples::UID, 0).unwrap();
+        let context: Value = serde_json::from_str(&ai_context(&snapshot)).unwrap();
+        assert_eq!(context["columns"][1], "元素");
+        assert_eq!(context["columns"][4], "天赋");
+        assert_eq!(context["rows"][0][4], "1/6/8", "11 级中有 3 级来自命座");
+        assert_eq!(context["rows"][0][1], "NewElement", "未知元素保留原文");
     }
 
     #[test]
@@ -193,6 +252,6 @@ mod tests {
         let raw = samples::genshin_raw(vec![samples::genshin_entry()]);
         let snapshot = convert_genshin(&raw, samples::UID, 0).unwrap();
         let context: Value = serde_json::from_str(&ai_context(&snapshot)).unwrap();
-        assert_eq!(context["rows"][0][6], "散件×1");
+        assert_eq!(context["rows"][0][7], "散件×1");
     }
 }

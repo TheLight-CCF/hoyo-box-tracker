@@ -103,6 +103,7 @@ impl<'a> PropertyNames<'a> {
             name,
             value: raw.value,
             times: None,
+            is_preview: false,
         }
     }
 
@@ -112,12 +113,12 @@ impl<'a> PropertyNames<'a> {
             .collect()
     }
 
-    /// 已生效的副词条。
+    /// 副词条，包括尚未解锁的预告词条。
     pub(super) fn sub_stats(&self, raw: Vec<RawProperty>) -> Vec<Stat> {
         raw.into_iter()
-            .filter(|property| !property.is_preview)
             .map(|property| Stat {
                 times: Some(property.times),
+                is_preview: property.is_preview,
                 ..self.stat(property)
             })
             .collect()

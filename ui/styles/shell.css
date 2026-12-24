@@ -1,0 +1,383 @@
+/* 窗口框架：导航栏、命令栏、工作区，以及浮层 */
+
+body {
+  display: grid;
+  grid: "rail bar" 48px "rail main" minmax(0, 1fr) / 68px minmax(0, 1fr);
+  height: 100vh;
+  overflow: hidden;
+}
+
+/* —— 导航栏 —— */
+
+.rail {
+  grid-area: rail;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 6px;
+  border-right: 1px solid var(--line);
+  background: var(--surface-0);
+
+  > div {
+    display: grid;
+    gap: 2px;
+  }
+
+  hr {
+    margin: 0 8px;
+    border: 0;
+    border-top: 1px solid var(--line);
+  }
+
+  .rail-end {
+    margin-top: auto;
+  }
+
+  button {
+    display: grid;
+    justify-items: center;
+    gap: 3px;
+    padding: 8px 0 6px;
+    border-radius: 7px;
+    color: var(--text-3);
+    font-size: 11px;
+    line-height: 16px;
+    transition:
+      color 120ms,
+      background-color 120ms;
+
+    .icon {
+      width: 20px;
+      height: 20px;
+    }
+
+    &:hover {
+      color: var(--text);
+      background: var(--surface-2);
+    }
+
+    &[aria-pressed="true"] {
+      color: var(--text);
+      background: var(--surface-3);
+    }
+
+    &[data-game-switch][aria-pressed="true"] {
+      color: var(--accent);
+      background: var(--accent-soft);
+      box-shadow: inset 2px 0 var(--accent);
+    }
+  }
+}
+
+/* —— 命令栏 —— */
+
+.command-bar {
+  grid-area: bar;
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px 0 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-0);
+
+  /* 底边的一段强调色，与导航栏一起表明当前的游戏 */
+  &::after {
+    content: "";
+    position: absolute;
+    inset: auto 0 -1px;
+    height: 1px;
+    background: linear-gradient(90deg, var(--accent), var(--accent-end) 22%, transparent 60%);
+    pointer-events: none;
+  }
+
+  h1 {
+    color: var(--accent);
+    font-size: 15px;
+  }
+
+  .identity-line {
+    display: flex;
+    gap: 12px;
+    margin-right: auto;
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+
+  #sync-time {
+    white-space: nowrap;
+  }
+
+  /* 固定宽度，倒计时变化时按钮不会跳动 */
+  #sync {
+    width: 108px;
+  }
+
+  #sync[data-busy="true"] .icon {
+    animation: spin 900ms linear infinite;
+  }
+}
+
+@keyframes spin {
+  to {
+    rotate: 1turn;
+  }
+}
+
+/* —— 工作区：视图与详情面板各自滚动 —— */
+
+main {
+  grid-area: main;
+  display: grid;
+  min-height: 0;
+}
+
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  min-height: 0;
+}
+
+.view {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.scroll {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden auto;
+  overflow-anchor: none;
+  scrollbar-gutter: stable;
+}
+
+.toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--line);
+
+  > p {
+    flex: 1;
+    color: var(--text-2);
+  }
+}
+
+.notice {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 8px;
+  min-height: min(100%, 420px);
+  padding: 32px;
+  color: var(--text-2);
+  text-align: center;
+
+  h2 {
+    color: var(--text);
+    font-size: 16px;
+  }
+
+  p {
+    max-width: 40em;
+    text-wrap: balance;
+  }
+
+  .button {
+    margin-top: 8px;
+  }
+}
+
+/* —— 浮层 —— */
+
+.account,
+.login,
+.confirm,
+.toast {
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  color: var(--text);
+  background: var(--surface-2);
+  box-shadow: 0 6px 20px oklch(0 0 0 / 0.3);
+}
+
+.account {
+  position: fixed;
+  inset: auto auto 10px 76px;
+  gap: 10px;
+  width: 300px;
+  padding: 14px;
+
+  &:popover-open {
+    display: grid;
+  }
+
+  h2 {
+    color: var(--text-3);
+    font-weight: 400;
+    font-size: 12px;
+
+    + p {
+      margin-top: -8px;
+      font-weight: 600;
+      font-size: 15px;
+    }
+  }
+
+  section {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    gap: 2px 12px;
+    padding: 8px 10px;
+    border: 1px solid var(--line);
+    border-left: 2px solid var(--accent);
+    border-radius: 6px;
+    background: var(--surface-1);
+
+    h3 {
+      color: var(--accent);
+    }
+
+    > :nth-child(even) {
+      text-align: right;
+    }
+
+    > p {
+      color: var(--text-2);
+      font-size: 12px;
+    }
+
+    .selectable {
+      color: var(--text);
+      font-size: 13px;
+    }
+
+    .muted {
+      grid-column: 1 / -1;
+      color: var(--text-3);
+    }
+  }
+
+  > .muted {
+    font-size: 12px;
+  }
+
+  footer {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+}
+
+dialog {
+  margin: auto;
+
+  &::backdrop {
+    background: oklch(0.12 0.01 264 / 0.6);
+  }
+
+  h2 {
+    font-size: 15px;
+  }
+}
+
+.login {
+  padding: 20px 24px 16px;
+  text-align: center;
+
+  .qr {
+    display: grid;
+    place-items: center;
+    width: 232px;
+    height: 232px;
+    margin: 14px auto 12px;
+    padding: 8px;
+    border-radius: 8px;
+    background: var(--surface-3);
+
+    &:has(img:not([hidden])) {
+      background: white;
+    }
+
+    img {
+      width: 100%;
+      transition: opacity 160ms;
+    }
+  }
+
+  &[data-state="stopped"] .qr img {
+    opacity: 0.12;
+  }
+
+  &[data-state="scanned"] p {
+    color: var(--accent);
+  }
+
+  p {
+    max-width: 280px;
+    min-height: 20px;
+    color: var(--text-2);
+  }
+
+  footer {
+    display: flex;
+    justify-content: center;
+    gap: 8px;
+    margin-top: 14px;
+  }
+}
+
+.confirm {
+  width: 380px;
+  padding: 18px 20px 16px;
+
+  p {
+    margin: 8px 0 16px;
+    color: var(--text-2);
+  }
+
+  form {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+}
+
+.toasts {
+  position: fixed;
+  inset: auto 0 16px 68px;
+  display: grid;
+  justify-items: center;
+  pointer-events: none;
+}
+
+.toast {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 560px;
+  padding: 8px 8px 8px 14px;
+  background: var(--surface-3);
+  pointer-events: auto;
+  transition:
+    translate 180ms ease-out,
+    opacity 180ms;
+
+  @starting-style {
+    translate: 0 8px;
+    opacity: 0;
+  }
+
+  > .icon {
+    color: var(--accent);
+  }
+
+  &[data-error] > .icon {
+    color: var(--danger);
+  }
+}

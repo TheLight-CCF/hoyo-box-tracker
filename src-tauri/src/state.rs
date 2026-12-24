@@ -8,6 +8,7 @@ use std::{
 
 use hoyo_box_core::{
     auth::{AuthError, CredentialStore, DEFAULT_CREDENTIALS_PATH, MhyAuth, QrLoginSession},
+    avatars::{AvatarCache, DEFAULT_AVATAR_DIR},
     config::{AuthStatus, ConfigError},
     db::{DEFAULT_DB_PATH, Database, DbError},
     models::{AccountSnapshot, Game},
@@ -18,6 +19,7 @@ use crate::{cooldown::CooldownLock, error::CommandResult};
 
 pub struct AppState {
     pub auth: MhyAuth,
+    pub avatars: AvatarCache,
     pub cooldown: CooldownLock,
     env_file: PathBuf,
     db_path: PathBuf,
@@ -33,6 +35,7 @@ impl AppState {
         let store = CredentialStore::new(root.join(DEFAULT_CREDENTIALS_PATH));
         Ok(Self {
             auth: MhyAuth::new(store)?,
+            avatars: AvatarCache::new(root.join(DEFAULT_AVATAR_DIR))?,
             cooldown: CooldownLock::default(),
             env_file: root.join(".env"),
             db_path: root.join(DEFAULT_DB_PATH),

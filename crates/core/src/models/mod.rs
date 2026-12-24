@@ -61,6 +61,9 @@ pub struct Character {
     pub rarity: u32,
     /// 元素 / 属性，沿用接口的英文标识，如 `Cryo`、`ice`。
     pub element: String,
+    /// 头像图片的地址，供 [`AvatarCache`](crate::avatars::AvatarCache) 下载。
+    #[serde(default)]
+    pub icon: String,
     pub level: u32,
     /// 命座 / 星魂数。
     pub rank: u32,

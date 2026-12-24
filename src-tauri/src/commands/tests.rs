@@ -13,7 +13,7 @@ use hoyo_box_core::{
 use serde_json::{Value, json};
 use tauri::{
     App, Manager, WebviewWindow, WebviewWindowBuilder,
-    ipc::{CallbackFn, InvokeBody},
+    ipc::{CallbackFn, InvokeBody, InvokeResponseBody},
     test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context, noop_assets},
     webview::InvokeRequest,
 };
@@ -73,6 +73,11 @@ impl TestApp {
 
     /// 模拟前端的 `invoke`：成功与失败都以前端收到的 JSON 表示。
     fn invoke(&self, cmd: &str, args: Value) -> Result<Value, Value> {
+        self.invoke_raw(cmd, args)
+            .map(|body| body.deserialize().unwrap())
+    }
+
+    fn invoke_raw(&self, cmd: &str, args: Value) -> Result<InvokeResponseBody, Value> {
         let request = InvokeRequest {
             cmd: cmd.to_owned(),
             callback: CallbackFn(0),
@@ -82,7 +87,7 @@ impl TestApp {
             headers: Default::default(),
             invoke_key: INVOKE_KEY.to_owned(),
         };
-        get_ipc_response(&self.window, request).map(|body| body.deserialize().unwrap())
+        get_ipc_response(&self.window, request)
     }
 
     fn ok(&self, cmd: &str, args: Value) -> Value {
@@ -148,6 +153,7 @@ fn snapshot(uid: &str, fetched_at: i64, rank: u32) -> AccountSnapshot {
         name: "芙宁娜".to_owned(),
         rarity: 5,
         element: "Hydro".to_owned(),
+        icon: String::new(),
         level: 90,
         rank,
         weapon_info: Some(WeaponInfo {
@@ -244,9 +250,10 @@ async fn synced_data_is_available_through_every_query() {
         context["rows"],
         json!([[
             "芙宁娜",
-            "Hydro",
+            "水",
             90,
             3,
+            "1/9",
             "静水流涌之辉",
             1,
             "黄金剧团×4",
@@ -259,6 +266,24 @@ async fn synced_data_is_available_through_every_query() {
     assert_eq!(status["starrail"]["last_synced_at"], Value::Null);
     assert_eq!(status["db"]["snapshots"], 2);
     assert_eq!(status["db"]["events"], 1);
+}
+
+#[test]
+fn cached_avatars_are_returned_as_raw_bytes() {
+    let app = TestApp::new();
+    let avatar = || {
+        let args = json!({ "game": "genshin", "char_id": FURINA });
+        match app.invoke_raw("get_avatar", args).unwrap() {
+            InvokeResponseBody::Raw(bytes) => bytes,
+            InvokeResponseBody::Json(json) => panic!("应当返回原始字节，实际为 {json}"),
+        }
+    };
+    assert!(avatar().is_empty(), "尚未下载时为空");
+
+    let dir = app.root.join("data/avatars/genshin");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(format!("{FURINA}.png")), b"png").unwrap();
+    assert_eq!(avatar(), b"png");
 }
 
 #[tokio::test]

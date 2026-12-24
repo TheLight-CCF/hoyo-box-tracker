@@ -49,7 +49,8 @@ pub(super) struct EquipKey<'a> {
 }
 
 pub(super) fn equip_key(equip: &Equip) -> EquipKey<'_> {
-    let mut sub_stats: Vec<_> = equip.sub_stats.iter().map(stat_key).collect();
+    let active = equip.sub_stats.iter().filter(|stat| !stat.is_preview);
+    let mut sub_stats: Vec<_> = active.map(stat_key).collect();
     sub_stats.sort_unstable();
     EquipKey {
         id: equip.id,
@@ -114,10 +115,15 @@ mod tests {
 
     #[test]
     fn text_order_and_untracked_values_do_not_change_the_hash() {
-        let edits: [fn(&mut Value); 5] = [
+        let edits: [fn(&mut Value); 6] = [
             |entry| entry["name"] = json!("改名"),
             |entry| entry["equip"]["name"] = json!("改名"),
             |entry| entry["relics"][0]["properties"][0]["times"] = json!(9),
+            |entry| {
+                let preview = json!({ "property_type": 52, "value": "3.2%", "is_preview": true });
+                let properties = &mut entry["relics"][0]["properties"];
+                properties.as_array_mut().unwrap().push(preview);
+            },
             |entry| {
                 for list in ["/relics", "/relics/0/properties"] {
                     let list = entry.pointer_mut(list).unwrap();

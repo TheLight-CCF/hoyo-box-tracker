@@ -65,6 +65,8 @@ struct RawBase {
     actived_constellation_num: u32,
     #[serde(default, deserialize_with = "lenient")]
     rarity: u32,
+    #[serde(default, deserialize_with = "lenient")]
+    icon: String,
 }
 
 #[derive(Deserialize)]
@@ -121,6 +123,7 @@ fn character(raw: RawCharacter, names: &PropertyNames) -> Character {
         name: base.name,
         rarity: base.rarity,
         element: base.element,
+        icon: base.icon,
         level: base.level,
         rank: base.actived_constellation_num,
         weapon_info: Some(WeaponInfo {
@@ -208,6 +211,7 @@ mod tests {
             assert_eq!(character.id, id);
             assert_eq!(*name, base["name"]);
             assert_eq!(character.element, base["element"], "{name}");
+            assert_eq!(character.icon, base["icon"], "{name}");
             assert_eq!(character.rarity, base["rarity"], "{name}");
             assert_eq!(character.level, base["level"], "{name}");
             assert_eq!(character.rank, base["actived_constellation_num"], "{name}");

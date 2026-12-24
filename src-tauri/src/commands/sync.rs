@@ -47,17 +47,27 @@ pub enum SyncResult {
 pub async fn sync_game(state: State<'_, AppState>, game: String) -> CommandResult<Vec<SyncReport>> {
     if game != "all" {
         let game = parse_game(&game)?;
-        let result = sync(&state, game, state.fetch(game)).await?;
+        let result = sync_online(&state, game).await?;
         return Ok(vec![SyncReport { game, result }]);
     }
     let mut reports = Vec::new();
     for game in Game::ALL {
-        let result = sync(&state, game, state.fetch(game))
+        let result = sync_online(&state, game)
             .await
             .unwrap_or_else(|error| SyncResult::Failed { error });
         reports.push(SyncReport { game, result });
     }
     Ok(reports)
+}
+
+/// 联网同步一款游戏，成功后补齐本地缺少的角色头像。
+async fn sync_online(state: &AppState, game: Game) -> CommandResult<SyncResult> {
+    let result = sync(state, game, state.fetch(game)).await?;
+    // 数据已经保存，头像只影响展示，读取失败也不算同步失败。
+    if let Ok(Some(snapshot)) = state.latest_snapshot(game) {
+        state.avatars.download_missing(&snapshot).await;
+    }
+    Ok(result)
 }
 
 /// 冷却检查 → 拉取 → 对比并保存。冷却中或数据库不可用时不会执行 `fetch`。

@@ -88,6 +88,7 @@ pub struct Equip {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub set: Option<EquipSet>,
     pub main_stat: Stat,
+    /// 副词条，包括尚未解锁的预告词条，见 [`Stat::is_preview`]。
     pub sub_stats: Vec<Stat>,
 }
 
@@ -126,4 +127,7 @@ pub struct Stat {
     /// 副词条的强化次数，其他属性为 `None`。原神从 0 算起，星铁把初始词条计为 1。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub times: Option<u32>,
+    /// 星铁预告的副词条：强化后才解锁，目前没有生效，不参与 `build_hash` 与 Diff。
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_preview: bool,
 }

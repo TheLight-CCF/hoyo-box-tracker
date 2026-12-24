@@ -4,9 +4,9 @@ use std::cmp::Reverse;
 
 use serde::Serialize;
 
-use crate::models::{AccountSnapshot, BuildDetail, Character, Talent, WeaponInfo};
+use crate::models::{AccountSnapshot, BuildDetail, Character, Stat, Talent, WeaponInfo};
 
-/// 角色概要：不含面板与词条，装备只保留套装。完整内容见 [`Character`]。
+/// 角色概要：不含装备的词条，装备只保留套装。完整内容见 [`Character`]。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CharacterSummary {
     pub id: u32,
@@ -17,6 +17,8 @@ pub struct CharacterSummary {
     pub rank: u32,
     pub weapon_info: Option<WeaponInfo>,
     pub talents: Vec<Talent>,
+    /// 核心面板。
+    pub panel: Vec<Stat>,
     /// 已凑齐两件以上的套装，见 [`set_counts`]。
     pub sets: Vec<SetCount>,
     /// 已装备的圣遗物，或遗器与位面饰品的总件数。
@@ -78,6 +80,7 @@ fn summary(character: &Character) -> CharacterSummary {
         rank: character.rank,
         weapon_info: character.weapon_info.clone(),
         talents: character.detail.talents().to_vec(),
+        panel: character.detail.panel().to_vec(),
         sets: set_counts(&character.detail),
         equip_count: character.detail.equips().count(),
     }
@@ -107,6 +110,7 @@ mod tests {
             for summary in &roster {
                 let detail = &snapshot.characters[&summary.id].detail;
                 assert_eq!(summary.talents, detail.talents(), "{}", summary.name);
+                assert_eq!(summary.panel, detail.panel(), "{}", summary.name);
                 let in_sets: usize = summary.sets.iter().map(|set| set.count).sum();
                 assert!(in_sets <= summary.equip_count, "{}", summary.name);
             }

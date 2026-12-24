@@ -43,8 +43,9 @@ pub fn carry_over(previous: AccountSnapshot, current: &mut AccountSnapshot) {
 
 /// 面向用户的文案所用的游戏术语。
 pub(super) struct Terms {
+    pub(super) element: &'static str,
     pub(super) rank: &'static str,
-    talent: &'static str,
+    pub(super) talent: &'static str,
     pub(super) weapon: &'static str,
     pub(super) refinement: &'static str,
     pub(super) equip: &'static str,
@@ -53,6 +54,7 @@ pub(super) struct Terms {
 }
 
 const GENSHIN: Terms = Terms {
+    element: "元素",
     rank: "命座",
     talent: "天赋",
     weapon: "武器",
@@ -62,6 +64,7 @@ const GENSHIN: Terms = Terms {
 };
 
 const STARRAIL: Terms = Terms {
+    element: "属性",
     rank: "星魂",
     talent: "行迹",
     weapon: "光锥",

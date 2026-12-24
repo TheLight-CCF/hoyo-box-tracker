@@ -26,6 +26,7 @@ pub fn register<R: Runtime>(builder: Builder<R>, state: AppState) -> Builder<R> 
             sync::sync_game,
             query::get_box,
             query::get_character_detail,
+            query::get_avatar,
             query::get_events,
             query::export_ai_context,
             query::get_status,

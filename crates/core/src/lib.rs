@@ -3,6 +3,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub mod auth;
+pub mod avatars;
 pub mod config;
 pub mod db;
 pub mod engine;

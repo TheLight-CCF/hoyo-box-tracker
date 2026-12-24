@@ -10,14 +10,17 @@
     "windows": [
       {
         "title": "Hoyo Box Tracker",
-        "width": 1100,
-        "height": 760,
-        "minWidth": 720,
-        "minHeight": 480
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1080,
+        "minHeight": 640,
+        "center": true,
+        "theme": "Dark",
+        "backgroundColor": "#14171e"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' data: blob:; connect-src ipc: http://ipc.localhost"
     }
   },
   "bundle": {
