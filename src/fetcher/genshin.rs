@@ -1,12 +1,12 @@
 //! 《原神》全角色拉取：角色列表 + 详情（武器/圣遗物/天赋/命座/面板属性）。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{Channel, FetchError, MysClient, constants as c, data_array, names, parse_cn_uid};
 
 /// 两个接口的原始响应信封，未做任何裁剪。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenshinRaw {
     pub character_list: Value,
     pub character_detail: Value,

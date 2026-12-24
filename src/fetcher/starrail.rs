@@ -1,6 +1,6 @@
 //! 《崩坏：星穹铁道》全角色拉取。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{Channel, FetchError, MysClient, constants as c, data_array, names, parse_cn_uid};
@@ -8,7 +8,7 @@ use super::{Channel, FetchError, MysClient, constants as c, data_array, names, p
 /// `avatar/info` 的原始响应信封，未做任何裁剪。
 ///
 /// 该接口一次返回角色列表及各自的光锥、遗器、位面饰品、行迹、星魂与面板属性。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StarRailRaw {
     pub avatar_info: Value,
 }

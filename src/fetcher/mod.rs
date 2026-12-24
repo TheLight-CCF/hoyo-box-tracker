@@ -41,7 +41,7 @@ fn parse_cn_uid(uid: &str) -> Result<Channel, FetchError> {
 }
 
 /// 取出响应信封中 `data.<key>` 数组。
-fn data_array<'a>(envelope: &'a Value, key: &str) -> Result<&'a [Value], FetchError> {
+pub(crate) fn data_array<'a>(envelope: &'a Value, key: &str) -> Result<&'a [Value], FetchError> {
     envelope
         .get("data")
         .and_then(|data| data.get(key))

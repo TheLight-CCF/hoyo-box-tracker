@@ -1,0 +1,84 @@
+//! 双游统一的领域模型。
+//!
+//! [`AccountSnapshot`]、[`Character`] 与 [`DiffEvent`] 由两款游戏共用，玩法差异只出现在
+//! [`BuildDetail`] 中。快照会以 JSON 长期保存在本地数据库里，今后新增字段时须加
+//! `#[serde(default)]`，否则读不出旧快照。
+
+mod build;
+mod event;
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+pub use build::{BuildDetail, Equip, EquipSet, GenshinBuild, StarRailBuild, Stat, Talent};
+pub use event::{DiffEvent, EventType};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Game {
+    Genshin,
+    StarRail,
+}
+
+impl Game {
+    /// 与序列化结果一致的标识，也是数据库中的取值。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Genshin => "genshin",
+            Self::StarRail => "starrail",
+        }
+    }
+}
+
+/// 某一时刻的账号全角色快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountSnapshot {
+    pub game: Game,
+    pub uid: String,
+    /// 拉取时间（毫秒时间戳）。
+    pub fetched_at: i64,
+    /// 以角色 ID 为键。
+    pub characters: BTreeMap<u32, Character>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Character {
+    pub id: u32,
+    pub name: String,
+    pub rarity: u32,
+    /// 元素 / 属性，沿用接口的英文标识，如 `Cryo`、`ice`。
+    pub element: String,
+    pub level: u32,
+    /// 命座 / 星魂数。
+    pub rank: u32,
+    /// 武器 / 光锥，未装备时为 `None`。
+    pub weapon_info: Option<WeaponInfo>,
+    /// 养成状态的指纹，见 [`build_hash`](crate::engine::build_hash)。
+    pub build_hash: String,
+    pub detail: BuildDetail,
+}
+
+/// 武器 / 光锥。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WeaponInfo {
+    pub id: u32,
+    pub name: String,
+    pub rarity: u32,
+    pub level: u32,
+    /// 精炼 / 叠影等级。
+    pub refinement: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn game_identifier_matches_serialization() {
+        for game in [Game::Genshin, Game::StarRail] {
+            assert_eq!(serde_json::to_value(game).unwrap(), game.as_str());
+        }
+    }
+}
