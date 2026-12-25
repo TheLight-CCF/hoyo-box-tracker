@@ -159,16 +159,20 @@
   .quick-stats {
     grid-area: stats;
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 1px 6px;
     margin-top: 7px;
     padding-top: 4px;
     border-top: 1px solid var(--line);
     font-size: 12px;
+    line-height: 17px;
+    white-space: nowrap;
 
+    /* 卡片最窄时，一列恰好容纳「生命 38012」 */
     div {
       display: flex;
       align-items: baseline;
-      gap: 5px;
+      gap: 4px;
     }
 
     dt {
