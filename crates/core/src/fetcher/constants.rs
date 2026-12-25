@@ -61,10 +61,13 @@ pub const GAME_ROLES_URL: &str =
 pub const GENSHIN_GACHA_LOG_URL: &str =
     "https://public-operation-hk4e.mihoyo.com/gacha_info/api/getGachaLog";
 /// 跃迁记录，不含联动跃迁。
+///
+/// 必须是 `hkrpg_gacha_record`：旧路径 `gacha_record` 仍可访问，但只返回最近 6 个月的记录，而不是
+/// 游戏内能看到的 12 个月。
 pub const STARRAIL_GACHA_LOG_URL: &str =
-    "https://public-operation-hkrpg.mihoyo.com/common/gacha_record/api/getGachaLog";
+    "https://public-operation-hkrpg.mihoyo.com/common/hkrpg_gacha_record/api/getGachaLog";
 /// 联动跃迁（`gacha_type` 为 21、22）的记录，参数与返回格式同上。
 pub const STARRAIL_COLLAB_GACHA_LOG_URL: &str =
-    "https://public-operation-hkrpg.mihoyo.com/common/gacha_record/api/getLdGachaLog";
+    "https://public-operation-hkrpg.mihoyo.com/common/hkrpg_gacha_record/api/getLdGachaLog";
 
 pub const REQUEST_TIMEOUT_SECS: u64 = 30;

@@ -1,7 +1,7 @@
 // 抽卡历史：各卡池的保底进度、统计，以及每个五星用了多少抽。
 //
-// 平时只读取本地数据，点击「同步抽卡」或「读游戏缓存」才会联网。二者共用冷却，与命令栏的角色
-// 同步各自独立。
+// 平时只读取本地数据，点击「同步抽卡」「读游戏缓存」或「补全历史」才会联网。三者共用冷却，与命令栏
+// 的角色同步各自独立。
 
 import { avatar } from "./components.js";
 import { formatTime, h, icon, notice } from "./dom.js";
@@ -38,11 +38,25 @@ export function createGacha(game, session) {
     },
     "读游戏缓存",
   );
+  const backfillButton = h(
+    "button",
+    {
+      class: "link",
+      title: "跳过增量截止点，重新拉取官方保留的全部记录以补全更早的历史",
+      onclick: () => sync("auto", true),
+    },
+    "补全历史",
+  );
   const toolbar = h(
     "div",
     { class: "toolbar gacha-toolbar" },
     tabs,
-    h("div", { class: "actions" }, syncedAt, syncButton, cacheButton),
+    h(
+      "div",
+      { class: "actions" },
+      h("div", {}, syncedAt, backfillButton),
+      h("div", {}, syncButton, cacheButton),
+    ),
   );
   const pane = h("div", { class: "scroll gacha" });
 
@@ -58,18 +72,20 @@ export function createGacha(game, session) {
     else if (seconds > 0) label = `冷却 ${seconds} 秒`;
     syncButton.querySelector("span").textContent = label;
     syncButton.dataset.busy = syncing;
-    syncButton.disabled = cacheButton.disabled = syncing || seconds > 0;
+    for (const button of [syncButton, cacheButton, backfillButton]) {
+      button.disabled = syncing || seconds > 0;
+    }
     if (seconds > 0) cooldownTimer = setTimeout(renderSyncButtons, remaining % 1000 || 1000);
   }
 
-  /** 只由用户点击触发。`mode` 见 ipc.js 的 syncGacha。 */
-  async function sync(mode) {
+  /** 只由用户点击触发。`mode` 与 `full` 见 ipc.js 的 syncGacha。 */
+  async function sync(mode, full = false) {
     if (syncing) return;
     syncing = true;
     renderSyncButtons();
     const { name } = GAMES[game];
     try {
-      const { source, added, total } = await syncGacha(game, mode);
+      const { source, added, total } = await syncGacha(game, mode, full);
       const done = source === "cache" ? "已从游戏缓存同步" : "已同步";
       const result = added > 0 ? `新增 ${added} 条` : "没有新的记录";
       toast(`${name}抽卡记录${done}，${result}，共 ${total} 条`);
@@ -107,7 +123,7 @@ export function createGacha(game, session) {
     // 未登录时，抽卡记录与角色列表可能属于不同的账号。
     syncedAt.title = uid ? `UID ${uid}` : "";
     renderSyncButtons();
-    tabs.hidden = !hasRecords;
+    tabs.hidden = backfillButton.hidden = !hasRecords;
     if (!hasRecords) {
       pane.replaceChildren(emptyNotice(millis !== null));
       return;

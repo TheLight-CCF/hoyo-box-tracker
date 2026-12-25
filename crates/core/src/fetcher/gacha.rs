@@ -610,11 +610,60 @@ mod tests {
         assert!(started.elapsed() >= interval * 5, "换卡池时同样要等待");
     }
 
+    /// 路径不对时接口不会报错，只会少返回记录，因此逐一核对完整的请求。
     #[test]
-    fn collaboration_pools_use_their_own_endpoint() {
-        for (gacha_type, url) in STARRAIL_SOURCES {
-            let is_collab = ["21", "22"].contains(&gacha_type);
-            assert_eq!(url.ends_with("/getLdGachaLog"), is_collab, "{gacha_type}");
+    fn requests_match_the_official_endpoints_exactly() {
+        let genshin = "https://public-operation-hk4e.mihoyo.com/gacha_info/api/getGachaLog";
+        let starrail =
+            "https://public-operation-hkrpg.mihoyo.com/common/hkrpg_gacha_record/api/getGachaLog";
+        let collab =
+            "https://public-operation-hkrpg.mihoyo.com/common/hkrpg_gacha_record/api/getLdGachaLog";
+        assert_eq!(
+            GENSHIN_SOURCES,
+            ["301", "302", "200", "500"].map(|gacha_type| (gacha_type, genshin))
+        );
+        assert_eq!(
+            STARRAIL_SOURCES,
+            [
+                ("11", starrail),
+                ("12", starrail),
+                ("1", starrail),
+                ("21", collab),
+                ("22", collab)
+            ]
+        );
+
+        let http = Client::new();
+        for (sources, game_biz, region) in [
+            (&GENSHIN_SOURCES[..], "hk4e_cn", "cn_gf01"),
+            (&STARRAIL_SOURCES[..], "hkrpg_cn", "prod_gf_cn"),
+        ] {
+            let authkey = GachaAuthKey {
+                game_biz: game_biz.to_owned(),
+                region: region.to_owned(),
+                ..authkey()
+            };
+            for &(gacha_type, source) in sources {
+                let request = page_request(&http, source, &authkey, gacha_type, 3, "985").unwrap();
+                let (url, _) = request.url().as_str().split_once('?').unwrap();
+                assert_eq!(url, source);
+                let query: Vec<_> = request.url().query_pairs().into_owned().collect();
+                let expected = [
+                    ("region", region),
+                    ("authkey_ver", "1"),
+                    ("sign_type", "2"),
+                    ("auth_appid", "webview_gacha"),
+                    ("lang", "zh-cn"),
+                    ("authkey", SECRET),
+                    ("game_biz", game_biz),
+                    ("gacha_type", gacha_type),
+                    ("page", "3"),
+                    ("size", "20"),
+                    ("end_id", "985"),
+                ]
+                .map(|(key, value)| (key.to_owned(), value.to_owned()));
+                assert_eq!(query, expected);
+            }
         }
     }
 }

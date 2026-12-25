@@ -558,16 +558,20 @@
 /* —— 抽卡历史 —— */
 
 .gacha-toolbar {
+  /* 空间不足时同步状态与按钮各占一行，都靠右对齐 */
   .actions {
     display: flex;
-    align-items: center;
-    gap: 8px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 8px 12px;
     margin-left: auto;
-    white-space: nowrap;
-  }
 
-  .muted {
-    margin-right: 4px;
+    > div {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      white-space: nowrap;
+    }
   }
 
   /* 固定宽度，倒计时变化时按钮不会跳动 */

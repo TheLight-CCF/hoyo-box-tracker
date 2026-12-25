@@ -6,8 +6,12 @@
 const { invoke } = window.__TAURI__.core;
 
 export const syncGame = (game) => invoke("sync_game", { game });
-/** `mode` 为 `auto`（先用登录凭证，不可用时改读游戏缓存）、`stoken` 或 `cache`。 */
-export const syncGacha = (game, mode = "auto") => invoke("sync_gacha", { game, mode });
+/**
+ * `mode` 为 `auto`（先用登录凭证，不可用时改读游戏缓存）、`stoken` 或 `cache`；`full` 为 true 时重新
+ * 拉取官方保留的全部记录，而不只是新增的部分。
+ */
+export const syncGacha = (game, mode = "auto", full = false) =>
+  invoke("sync_gacha", { game, mode, full });
 export const startQrLogin = () => invoke("start_qr_login");
 export const pollQrLogin = (ticket) => invoke("poll_qr_login", { ticket });
 

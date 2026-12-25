@@ -227,8 +227,12 @@ option {
 .link {
   color: var(--accent);
 
-  &:hover {
+  &:hover:enabled {
     text-decoration: underline;
+  }
+
+  &:disabled {
+    color: var(--text-3);
   }
 }
 

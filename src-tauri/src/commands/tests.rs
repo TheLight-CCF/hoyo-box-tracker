@@ -427,6 +427,11 @@ fn every_failure_is_a_structured_error() {
             json!({ "game": "genshin", "mode": "cache" }),
             "GAME_CACHE_NOT_FOUND",
         ),
+        (
+            "sync_gacha",
+            json!({ "game": "starrail", "mode": "auto", "full": true }),
+            "GAME_CACHE_NOT_FOUND",
+        ),
         // 没有指定时是 auto：未登录也会改读游戏缓存。
         (
             "sync_gacha",
@@ -538,7 +543,7 @@ async fn synced_gacha_records_are_summarized_with_local_avatars() {
     app.state()
         .with_db(|db| db.record(snapshot(UID, 1000, 2)))
         .unwrap();
-    let report = gacha::sync(app.state(), Game::Genshin, |latest_ids| async move {
+    let report = gacha::sync(app.state(), Game::Genshin, false, |latest_ids| async move {
         assert!(latest_ids.is_empty(), "首次同步拉取全部记录");
         let records = gacha_records(&[
             (1, "杂物", "3"),
@@ -601,7 +606,7 @@ async fn gacha_sync_is_incremental_and_failures_do_not_start_the_cooldown() {
         .with_db(|db| db.upsert_gacha_records(Game::Genshin, UID, 1, &saved))
         .unwrap();
 
-    let err = gacha::sync(app.state(), Game::Genshin, |_| async {
+    let err = gacha::sync(app.state(), Game::Genshin, false, |_| async {
         Err(SyncError::Fetch(FetchError::AuthKeyExpired {
             retcode: -101,
             message: "authkey timeout".to_owned(),
@@ -618,7 +623,7 @@ async fn gacha_sync_is_incremental_and_failures_do_not_start_the_cooldown() {
     assert_eq!(overview["cooldown_secs"], 0);
     assert_eq!(overview["last_synced_at"], 1);
 
-    let report = gacha::sync(app.state(), Game::Genshin, |latest_ids| async move {
+    let report = gacha::sync(app.state(), Game::Genshin, false, |latest_ids| async move {
         assert_eq!(latest_ids[UID]["301"], "2");
         let records = gacha_records(&[(3, "杂物", "3")]);
         fetched(GachaSource::Stoken, Some(UID), records)
@@ -627,6 +632,57 @@ async fn gacha_sync_is_incremental_and_failures_do_not_start_the_cooldown() {
     .unwrap();
     let report = json!(report);
     assert_eq!((&report["added"], &report["total"]), (&json!(1), &json!(3)));
+}
+
+/// 增量同步到不了比本地更早的记录，`full` 应当忽略截止点并把它们补上。
+#[tokio::test]
+async fn full_sync_backfills_older_records_without_duplicates() {
+    let app = TestApp::new().log_in();
+    let saved = gacha_records(&[(5, "芙宁娜", "5"), (6, "杂物", "3")]);
+    app.state()
+        .with_db(|db| db.upsert_gacha_records(Game::Genshin, UID, 1, &saved))
+        .unwrap();
+
+    let report = gacha::sync(app.state(), Game::Genshin, true, |latest_ids| async move {
+        assert!(latest_ids.is_empty(), "不应有截止点");
+        let records = gacha_records(&[
+            (3, "杂物", "3"),
+            (4, "刻晴", "5"),
+            (5, "改名", "5"),
+            (6, "杂物", "3"),
+            (7, "杂物", "3"),
+        ]);
+        fetched(GachaSource::Cache, Some(UID), records)
+    })
+    .await
+    .unwrap();
+    let report = json!(report);
+    assert_eq!((&report["added"], &report["total"]), (&json!(3), &json!(5)));
+
+    // 补上更早的五星后，之后的保底与大小保底随之更正，已有的记录保持不变。
+    let overview = app.ok("get_gacha_summary", json!({ "game": "genshin" }));
+    let pool = &overview["pools"][0];
+    assert_eq!(
+        (&pool["total_pulls"], &pool["current_pity"]),
+        (&json!(5), &json!(2))
+    );
+    let pulls: Vec<_> = pool["five_stars"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pull| (&pull["name"], &pull["pity"], &pull["is_guaranteed"]))
+        .collect();
+    assert_eq!(
+        pulls,
+        [
+            (&json!("芙宁娜"), &json!(1), &json!(true)),
+            (&json!("刻晴"), &json!(2), &json!(false)),
+        ]
+    );
+
+    // 与其他方式共用冷却。
+    let args = json!({ "game": "genshin", "mode": "auto", "full": true });
+    assert_eq!(app.error_code("sync_gacha", args), "SYNC_COOLDOWN");
 }
 
 /// 以下情况都在联网之前返回，也不会占用冷却。
@@ -665,7 +721,7 @@ fn gacha_sync_without_the_required_login_is_a_structured_error() {
 async fn cache_sync_works_without_login() {
     let app = TestApp::new();
     let genshin = || json!({ "game": "genshin" });
-    let report = gacha::sync(app.state(), Game::Genshin, |_| async {
+    let report = gacha::sync(app.state(), Game::Genshin, false, |_| async {
         fetched(
             GachaSource::Cache,
             Some(UID),
@@ -684,7 +740,7 @@ async fn cache_sync_works_without_login() {
 
     // 登录的账号没有绑定星铁角色时，同样可以查询从缓存同步的记录。
     let app = TestApp::new().log_in();
-    gacha::sync(app.state(), Game::StarRail, |_| async {
+    gacha::sync(app.state(), Game::StarRail, false, |_| async {
         fetched(GachaSource::Cache, Some("100000007"), Vec::new())
     })
     .await
@@ -696,7 +752,7 @@ async fn cache_sync_works_without_login() {
 #[tokio::test]
 async fn empty_cache_sync_without_a_known_account_saves_nothing() {
     let app = TestApp::new();
-    let report = gacha::sync(app.state(), Game::StarRail, |_| async {
+    let report = gacha::sync(app.state(), Game::StarRail, false, |_| async {
         fetched(GachaSource::Cache, None, Vec::new())
     })
     .await
@@ -715,7 +771,7 @@ async fn empty_cache_sync_without_a_known_account_saves_nothing() {
 #[tokio::test]
 async fn cache_of_another_account_is_rejected() {
     let app = TestApp::new().log_in();
-    let err = gacha::sync(app.state(), Game::Genshin, |_| async {
+    let err = gacha::sync(app.state(), Game::Genshin, false, |_| async {
         Err(SyncError::Fetch(FetchError::CacheAccountMismatch))
     })
     .await
@@ -729,7 +785,7 @@ async fn cache_of_another_account_is_rejected() {
 #[tokio::test]
 async fn gacha_records_stay_available_after_logout() {
     let app = TestApp::new().log_in();
-    let report = gacha::sync(app.state(), Game::Genshin, |_| async {
+    let report = gacha::sync(app.state(), Game::Genshin, false, |_| async {
         let records = gacha_records(&[(1, "芙宁娜", "5")]);
         fetched(GachaSource::Stoken, Some(UID), records)
     })

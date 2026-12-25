@@ -426,7 +426,7 @@ pub(crate) mod tests {
     #[test]
     fn api_urls_with_missing_optional_parameters_use_defaults() {
         let bytes = b"1/0/_dk_https://mihoyo.com https://mihoyo.com \
-            https://public-operation-hkrpg.mihoyo.com/common/gacha_record/api/getGachaLog\
+            https://public-operation-hkrpg.mihoyo.com/common/hkrpg_gacha_record/api/getGachaLog\
             ?authkey=KEY&game_biz=hkrpg_cn&size=5";
         let authkey = latest_authkey(bytes, Game::StarRail).unwrap();
         assert_eq!(authkey.authkey, "KEY");
