@@ -190,12 +190,16 @@ impl AuthStatus {
         }
     }
 
+    /// 某款游戏所用的角色。
+    pub fn role(&self, game: Game) -> Option<&GameRole> {
+        match game {
+            Game::Genshin => self.genshin.as_ref(),
+            Game::StarRail => self.starrail.as_ref(),
+        }
+    }
+
     pub fn uid(&self, game: Game) -> Option<&str> {
-        let role = match game {
-            Game::Genshin => &self.genshin,
-            Game::StarRail => &self.starrail,
-        };
-        role.as_ref().map(|role| role.game_uid.as_str())
+        self.role(game).map(|role| role.game_uid.as_str())
     }
 }
 

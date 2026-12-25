@@ -3,10 +3,10 @@
 use std::{collections::BTreeMap, env, fs, path::PathBuf, thread};
 
 use hoyo_box_core::{
-    fetcher::FetchError,
+    fetcher::{FetchError, FetchedGacha},
     models::{
-        AccountSnapshot, BuildDetail, Character, Equip, EquipSet, GachaRecord, Game, GenshinBuild,
-        Stat, Talent, WeaponInfo,
+        AccountSnapshot, BuildDetail, Character, Equip, EquipSet, GachaRecord, GachaSource, Game,
+        GenshinBuild, Stat, Talent, WeaponInfo,
     },
     sync::SyncError,
 };
@@ -40,7 +40,9 @@ impl TestApp {
     fn new() -> Self {
         let root = env::temp_dir().join(format!("hoyo-box-ipc-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("data")).unwrap();
-        let app = register(mock_builder(), AppState::new(&root).unwrap())
+        // 指向不存在的目录：读取游戏缓存必定失败，不会接触本机真实的游戏，也就不会联网。
+        let state = AppState::new(&root, Some(root.join("game-logs"))).unwrap();
+        let app = register(mock_builder(), state)
             .build(mock_context(noop_assets()))
             .unwrap();
         let window = WebviewWindowBuilder::new(&app, "main", Default::default())
@@ -410,7 +412,27 @@ fn every_failure_is_a_structured_error() {
             "INVALID_GAME",
         ),
         ("sync_gacha", json!({ "game": "all" }), "INVALID_GAME"),
-        ("sync_gacha", json!({ "game": "genshin" }), "NOT_LOGGED_IN"),
+        (
+            "sync_gacha",
+            json!({ "game": "genshin", "mode": "other" }),
+            "INVALID_GACHA_MODE",
+        ),
+        (
+            "sync_gacha",
+            json!({ "game": "genshin", "mode": "stoken" }),
+            "NOT_LOGGED_IN",
+        ),
+        (
+            "sync_gacha",
+            json!({ "game": "genshin", "mode": "cache" }),
+            "GAME_CACHE_NOT_FOUND",
+        ),
+        // 没有指定时是 auto：未登录也会改读游戏缓存。
+        (
+            "sync_gacha",
+            json!({ "game": "genshin" }),
+            "GAME_CACHE_NOT_FOUND",
+        ),
         (
             "poll_qr_login",
             json!({ "ticket": "unknown" }),
@@ -492,6 +514,15 @@ fn gacha_records(items: &[(u32, &str, &str)]) -> Vec<GachaRecord> {
         .collect()
 }
 
+fn fetched(
+    source: GachaSource,
+    uid: Option<&str>,
+    records: Vec<GachaRecord>,
+) -> Result<(GachaSource, FetchedGacha), SyncError> {
+    let uid = uid.map(str::to_owned);
+    Ok((source, FetchedGacha { uid, records }))
+}
+
 #[tokio::test]
 async fn synced_gacha_records_are_summarized_with_local_avatars() {
     let app = TestApp::new().log_in();
@@ -507,19 +538,20 @@ async fn synced_gacha_records_are_summarized_with_local_avatars() {
     app.state()
         .with_db(|db| db.record(snapshot(UID, 1000, 2)))
         .unwrap();
-    let report = gacha::sync(app.state(), Game::Genshin, |uid, latest_ids| async move {
-        assert_eq!(uid, UID);
+    let report = gacha::sync(app.state(), Game::Genshin, |latest_ids| async move {
         assert!(latest_ids.is_empty(), "首次同步拉取全部记录");
-        Ok(gacha_records(&[
+        let records = gacha_records(&[
             (1, "杂物", "3"),
             (2, "刻晴", "5"),
             (3, "芙宁娜", "5"),
             (4, "杂物", "4"),
-        ]))
+        ]);
+        fetched(GachaSource::Stoken, Some(UID), records)
     })
     .await
     .unwrap();
     let report = json!(report);
+    assert_eq!(report["source"], "stoken");
     assert_eq!((&report["added"], &report["total"]), (&json!(4), &json!(4)));
 
     let overview = app.ok("get_gacha_summary", genshin());
@@ -549,9 +581,12 @@ async fn synced_gacha_records_are_summarized_with_local_avatars() {
     );
 
     // 冷却只影响这款游戏的抽卡记录，不影响角色同步，反之亦然。
-    let err = app.invoke("sync_gacha", genshin()).unwrap_err();
-    assert_eq!(err["code"], "SYNC_COOLDOWN");
-    assert!((59..=60).contains(&err["retry_after_secs"].as_u64().unwrap()));
+    for mode in [json!(null), json!("stoken"), json!("cache")] {
+        let args = json!({ "game": "genshin", "mode": mode });
+        let err = app.invoke("sync_gacha", args).unwrap_err();
+        assert_eq!(err["code"], "SYNC_COOLDOWN", "各种方式共用冷却");
+        assert!((59..=60).contains(&err["retry_after_secs"].as_u64().unwrap()));
+    }
     let status = app.ok("get_status", json!({}));
     assert_eq!(status["genshin"]["cooldown_secs"], 0);
     let starrail = app.ok("get_gacha_summary", json!({ "game": "starrail" }));
@@ -566,7 +601,7 @@ async fn gacha_sync_is_incremental_and_failures_do_not_start_the_cooldown() {
         .with_db(|db| db.upsert_gacha_records(Game::Genshin, UID, 1, &saved))
         .unwrap();
 
-    let err = gacha::sync(app.state(), Game::Genshin, |_, _| async {
+    let err = gacha::sync(app.state(), Game::Genshin, |_| async {
         Err(SyncError::Fetch(FetchError::AuthKeyExpired {
             retcode: -101,
             message: "authkey timeout".to_owned(),
@@ -583,9 +618,10 @@ async fn gacha_sync_is_incremental_and_failures_do_not_start_the_cooldown() {
     assert_eq!(overview["cooldown_secs"], 0);
     assert_eq!(overview["last_synced_at"], 1);
 
-    let report = gacha::sync(app.state(), Game::Genshin, |_, latest_ids| async move {
-        assert_eq!(latest_ids["301"], "2");
-        Ok(gacha_records(&[(3, "杂物", "3")]))
+    let report = gacha::sync(app.state(), Game::Genshin, |latest_ids| async move {
+        assert_eq!(latest_ids[UID]["301"], "2");
+        let records = gacha_records(&[(3, "杂物", "3")]);
+        fetched(GachaSource::Stoken, Some(UID), records)
     })
     .await
     .unwrap();
@@ -597,13 +633,13 @@ async fn gacha_sync_is_incremental_and_failures_do_not_start_the_cooldown() {
 #[test]
 fn gacha_sync_without_the_required_login_is_a_structured_error() {
     let app = TestApp::new().log_in();
-    let starrail = || json!({ "game": "starrail" });
+    let starrail = || json!({ "game": "starrail", "mode": "stoken" });
     assert_eq!(app.error_code("sync_gacha", starrail()), "NO_GAME_ROLE");
     assert_eq!(app.error_code("sync_gacha", starrail()), "NO_GAME_ROLE");
 
     let app = TestApp::new().log_in_with_stoken("");
     let err = app
-        .invoke("sync_gacha", json!({ "game": "genshin" }))
+        .invoke("sync_gacha", json!({ "game": "genshin", "mode": "stoken" }))
         .unwrap_err();
     assert_eq!(err["code"], "NO_STOKEN");
     assert!(
@@ -611,13 +647,91 @@ fn gacha_sync_without_the_required_login_is_a_structured_error() {
         "{err}"
     );
     assert!(!err.to_string().contains("SECRET"), "{err}");
+
+    // auto 改读游戏缓存仍失败时，同时说明两方面的原因。
+    let err = app
+        .invoke("sync_gacha", json!({ "game": "genshin" }))
+        .unwrap_err();
+    assert_eq!(err["code"], "GAME_CACHE_NOT_FOUND");
+    let message = err["message"].as_str().unwrap();
+    for part in ["缺少扫码登录的凭证", "没有找到原神的游戏缓存"] {
+        assert!(message.contains(part), "{message}");
+    }
+    assert!(!message.contains("game-logs"), "不应含有本机路径");
+}
+
+/// 未登录时从游戏缓存同步：保存在由记录得知的 UID 之下，并且能够查询到。
+#[tokio::test]
+async fn cache_sync_works_without_login() {
+    let app = TestApp::new();
+    let genshin = || json!({ "game": "genshin" });
+    let report = gacha::sync(app.state(), Game::Genshin, |_| async {
+        fetched(
+            GachaSource::Cache,
+            Some(UID),
+            gacha_records(&[(1, "芙宁娜", "5")]),
+        )
+    })
+    .await
+    .unwrap();
+    let report = json!(report);
+    assert_eq!(report["source"], "cache");
+    assert_eq!((&report["added"], &report["total"]), (&json!(1), &json!(1)));
+    let overview = app.ok("get_gacha_summary", genshin());
+    assert_eq!(overview["uid"], UID);
+    assert_eq!(overview["last_synced_at"], report["synced_at"]);
+    assert_eq!(overview["pools"][0]["five_star_count"], 1);
+
+    // 登录的账号没有绑定星铁角色时，同样可以查询从缓存同步的记录。
+    let app = TestApp::new().log_in();
+    gacha::sync(app.state(), Game::StarRail, |_| async {
+        fetched(GachaSource::Cache, Some("100000007"), Vec::new())
+    })
+    .await
+    .unwrap();
+    let overview = app.ok("get_gacha_summary", json!({ "game": "starrail" }));
+    assert_eq!(overview["uid"], "100000007");
+}
+
+#[tokio::test]
+async fn empty_cache_sync_without_a_known_account_saves_nothing() {
+    let app = TestApp::new();
+    let report = gacha::sync(app.state(), Game::StarRail, |_| async {
+        fetched(GachaSource::Cache, None, Vec::new())
+    })
+    .await
+    .unwrap();
+    let report = json!(report);
+    assert_eq!(report["source"], "cache");
+    assert_eq!((&report["added"], &report["total"]), (&json!(0), &json!(0)));
+    assert!(report["synced_at"].as_i64().unwrap() > 0);
+    let overview = app.ok("get_gacha_summary", json!({ "game": "starrail" }));
+    assert_eq!(overview["uid"], Value::Null);
+    assert_eq!(overview["last_synced_at"], Value::Null);
+    assert!(overview["cooldown_secs"].as_u64().unwrap() >= 59);
+}
+
+/// 缓存属于另一个账号时整次放弃，已有的记录不受影响。
+#[tokio::test]
+async fn cache_of_another_account_is_rejected() {
+    let app = TestApp::new().log_in();
+    let err = gacha::sync(app.state(), Game::Genshin, |_| async {
+        Err(SyncError::Fetch(FetchError::CacheAccountMismatch))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(json!(err)["code"], "CACHE_ACCOUNT_MISMATCH");
+    let overview = app.ok("get_gacha_summary", json!({ "game": "genshin" }));
+    assert_eq!(overview["last_synced_at"], Value::Null);
+    assert_eq!(overview["cooldown_secs"], 0);
 }
 
 #[tokio::test]
 async fn gacha_records_stay_available_after_logout() {
     let app = TestApp::new().log_in();
-    let report = gacha::sync(app.state(), Game::Genshin, |_, _| async {
-        Ok(gacha_records(&[(1, "芙宁娜", "5")]))
+    let report = gacha::sync(app.state(), Game::Genshin, |_| async {
+        let records = gacha_records(&[(1, "芙宁娜", "5")]);
+        fetched(GachaSource::Stoken, Some(UID), records)
     })
     .await
     .unwrap();

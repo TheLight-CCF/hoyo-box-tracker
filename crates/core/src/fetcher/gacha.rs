@@ -3,7 +3,7 @@
 //! 只依赖 [`GachaAuthKey`]，不关心它的来源。任何一页失败都会放弃整次拉取：接口由新到旧返回，
 //! 如果保存了前几页，下次增量拉取会从这里截止，更早的缺口就再也补不上了。
 
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
 use reqwest::{Client, Request, header::USER_AGENT, redirect::Policy};
 use serde_json::Value;
@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::{FetchError, constants as c, data_array, execute};
 use crate::{
     auth::constants::AUTH_APPID,
-    models::{GachaAuthKey, GachaRecord, Game, gacha_id_order},
+    models::{GachaAuthKey, GachaRecord, Game, LatestGachaIds, gacha_id_order},
 };
 
 const PAGE_SIZE: &str = "20";
@@ -37,15 +37,25 @@ const STARRAIL_SOURCES: [Source; 5] = [
     ("22", c::STARRAIL_COLLAB_GACHA_LOG_URL),
 ];
 
-/// 拉取比 `latest_ids` 更新的全部抽卡记录。
+/// 一次拉取的结果。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FetchedGacha {
+    /// 记录所属的游戏角色。事先不知道，接口也没有返回任何记录时为 `None`。
+    pub uid: Option<String>,
+    /// 只含本地没有的新记录。
+    pub records: Vec<GachaRecord>,
+}
+
+/// 拉取比 `latest_ids` 更新的全部抽卡记录，本地没有时拉取接口保留的全部记录。失败时不重试。
 ///
-/// `latest_ids` 是各卡池（以 [`GachaRecord::pool_key`] 为键）本地最新的流水号，没有时拉取接口
-/// 保留的全部记录。失败时不重试。
+/// 每条记录都必须属于同一个角色：凭证自带的 UID，其次是 `expected_uid`；二者都没有时，以返回的
+/// 第一条记录为准。
 pub async fn fetch_gacha_logs(
     authkey: &GachaAuthKey,
     game: Game,
-    latest_ids: &HashMap<String, String>,
-) -> Result<Vec<GachaRecord>, FetchError> {
+    expected_uid: Option<&str>,
+    latest_ids: &LatestGachaIds,
+) -> Result<FetchedGacha, FetchError> {
     let http = Client::builder()
         .timeout(Duration::from_secs(c::REQUEST_TIMEOUT_SECS))
         .redirect(Policy::none())
@@ -54,21 +64,35 @@ pub async fn fetch_gacha_logs(
         Game::Genshin => &GENSHIN_SOURCES,
         Game::StarRail => &STARRAIL_SOURCES,
     };
-    fetch_sources(&http, authkey, game, latest_ids, sources, PAGE_INTERVAL).await
+    let interval = PAGE_INTERVAL;
+    fetch_sources(
+        &http,
+        authkey,
+        game,
+        expected_uid,
+        latest_ids,
+        sources,
+        interval,
+    )
+    .await
 }
 
 async fn fetch_sources(
     http: &Client,
     authkey: &GachaAuthKey,
     game: Game,
-    latest_ids: &HashMap<String, String>,
+    expected_uid: Option<&str>,
+    latest_ids: &LatestGachaIds,
     sources: &[Source<'_>],
     interval: Duration,
-) -> Result<Vec<GachaRecord>, FetchError> {
+) -> Result<FetchedGacha, FetchError> {
+    let mut uid = authkey
+        .uid
+        .clone()
+        .or_else(|| expected_uid.map(str::to_owned));
     let mut records = Vec::new();
     let mut is_first_request = true;
     for &(pool_key, url) in sources {
-        let latest = latest_ids.get(pool_key).map(|id| gacha_id_order(id));
         let mut end_id = "0".to_owned();
         let mut page = 1;
         loop {
@@ -93,6 +117,16 @@ async fn fetch_sources(
                 ));
             }
 
+            for record in &list {
+                if *uid.get_or_insert_with(|| record.uid.clone()) != record.uid {
+                    return Err(FetchError::CacheAccountMismatch);
+                }
+            }
+            let latest = uid
+                .as_ref()
+                .and_then(|uid| latest_ids.get(uid)?.get(pool_key))
+                .map(|id| gacha_id_order(id));
+
             let received = list.len();
             records.extend(list.into_iter().take_while(|record| {
                 latest.is_none_or(|latest| gacha_id_order(&record.id) > latest)
@@ -106,7 +140,7 @@ async fn fetch_sources(
             page += 1;
         }
     }
-    Ok(records)
+    Ok(FetchedGacha { uid, records })
 }
 
 fn page_request(
@@ -117,18 +151,20 @@ fn page_request(
     page: u32,
     end_id: &str,
 ) -> Result<Request, FetchError> {
+    // 接口不要求区服，未知时不发送。
+    let region = Some(("region", &authkey.region)).filter(|(_, region)| !region.is_empty());
     Ok(http
         .get(url)
         .header(
             USER_AGENT,
             format!("{}{}", c::USER_AGENT_PREFIX, c::APP_VERSION),
         )
+        .query(region.as_slice())
         .query(&[
             ("authkey_ver", authkey.authkey_ver.as_str()),
             ("sign_type", &authkey.sign_type),
             ("auth_appid", AUTH_APPID),
             ("lang", "zh-cn"),
-            ("region", &authkey.region),
             ("authkey", &authkey.authkey),
             ("game_biz", &authkey.game_biz),
             ("gacha_type", gacha_type),
@@ -173,17 +209,21 @@ fn parse_record(
             "抽卡记录的流水号不是数字".to_owned(),
         ));
     }
-    let uid = Some(text("uid")).filter(|uid| !uid.is_empty());
-    if uid.is_some_and(|uid| uid != authkey.uid) {
-        return Err(FetchError::InvalidResponse(
-            "返回的抽卡记录属于另一个游戏角色".to_owned(),
-        ));
-    }
+    let uid = match &authkey.uid {
+        // 凭证是为这个角色换取的，返回的只能是它的记录。
+        Some(uid) if text("uid").is_empty() || text("uid") == *uid => uid.clone(),
+        Some(_) => {
+            return Err(FetchError::InvalidResponse(
+                "返回的抽卡记录属于另一个游戏角色".to_owned(),
+            ));
+        }
+        None => required("uid")?,
+    };
     let gacha_type = Some(text("gacha_type")).filter(|value| !value.is_empty());
     Ok(GachaRecord {
         id,
         game,
-        uid: authkey.uid.clone(),
+        uid,
         gacha_type: gacha_type.unwrap_or_else(|| pool_key.to_owned()),
         pool_key: pool_key.to_owned(),
         item_id: text("item_id"),
@@ -197,6 +237,7 @@ fn parse_record(
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::HashMap,
         io::{BufRead, BufReader, Write},
         net::TcpListener,
         sync::mpsc::{self, Receiver},
@@ -221,7 +262,16 @@ mod tests {
             sign_type: "2".to_owned(),
             game_biz: "hk4e_cn".to_owned(),
             region: "cn_gf01".to_owned(),
-            uid: UID.to_owned(),
+            uid: Some(UID.to_owned()),
+        }
+    }
+
+    /// 取自游戏缓存的凭证，不知道属于哪个角色。
+    fn cached_authkey() -> GachaAuthKey {
+        GachaAuthKey {
+            uid: None,
+            region: String::new(),
+            ..authkey()
         }
     }
 
@@ -292,15 +342,37 @@ mod tests {
         sources: &[Source<'_>],
         latest_ids: &[(&str, &str)],
     ) -> Result<Vec<GachaRecord>, FetchError> {
+        let fetched = fetch_with(&authkey(), None, sources, latest_ids).await?;
+        assert_eq!(fetched.uid.as_deref(), Some(UID));
+        Ok(fetched.records)
+    }
+
+    /// `latest_ids` 属于 [`UID`]。
+    async fn fetch_with(
+        authkey: &GachaAuthKey,
+        expected_uid: Option<&str>,
+        sources: &[Source<'_>],
+        latest_ids: &[(&str, &str)],
+    ) -> Result<FetchedGacha, FetchError> {
         let latest_ids = latest_ids
             .iter()
             .map(|(key, id)| ((*key).to_owned(), (*id).to_owned()))
             .collect();
+        let latest_ids = HashMap::from([(UID.to_owned(), latest_ids)]);
         // 直连本地服务，不受系统代理影响。
         let http = Client::builder().no_proxy().build().unwrap();
         let interval = Duration::ZERO;
         let game = Game::Genshin;
-        fetch_sources(&http, &authkey(), game, &latest_ids, sources, interval).await
+        fetch_sources(
+            &http,
+            authkey,
+            game,
+            expected_uid,
+            &latest_ids,
+            sources,
+            interval,
+        )
+        .await
     }
 
     fn ids(records: &[GachaRecord]) -> Vec<u64> {
@@ -448,6 +520,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_authkey_discovers_the_account_and_stays_incremental() {
+        let (url, requests) = fake_service(|query| match query["gacha_type"].as_str() {
+            "500" => envelope(vec![]),
+            _ => paged(query, 1, 30),
+        });
+        // 第一个卡池没有记录，由之后的卡池得知 UID；得知之后同样在已有的记录处停下。
+        let sources = [("500", &*url), ("301", &*url)];
+        let fetched = fetch_with(&cached_authkey(), None, &sources, &[("301", "28")])
+            .await
+            .unwrap();
+        assert_eq!(fetched.uid.as_deref(), Some(UID));
+        assert_eq!(ids(&fetched.records), [30, 29]);
+        let requests: Vec<_> = requests.try_iter().collect();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].contains_key("region"), "未知的区服不发送");
+
+        // 没有新记录时仍然知道是哪个账号。
+        let fetched = fetch_with(&cached_authkey(), None, &sources, &[("301", "30")])
+            .await
+            .unwrap();
+        assert_eq!(fetched.uid.as_deref(), Some(UID));
+        assert!(fetched.records.is_empty());
+
+        // 一条记录都没有时无从得知。
+        let fetched = fetch_with(&cached_authkey(), None, &sources[..1], &[])
+            .await
+            .unwrap();
+        assert_eq!(fetched, FetchedGacha::default());
+    }
+
+    #[tokio::test]
+    async fn cached_records_of_another_account_are_never_mixed_in() {
+        let (url, requests) = fake_service(|query| paged(query, 1, 30));
+        let sources = [("301", &*url), ("302", &*url)];
+        let err = fetch_with(&cached_authkey(), Some("100000009"), &sources, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "CACHE_ACCOUNT_MISMATCH");
+        assert_eq!(requests.try_iter().count(), 1);
+        let fetched = fetch_with(&cached_authkey(), Some(UID), &sources, &[]).await;
+        assert_eq!(fetched.unwrap().records.len(), 60);
+
+        // 事先不知道 UID 时，前后也必须一致。
+        let (url, _requests) = fake_service(|query| {
+            let mut other = item(1, "301");
+            other["uid"] = json!("100000009");
+            match query["page"].as_str() {
+                "1" => envelope(vec![item(2, "301")]),
+                _ => envelope(vec![other]),
+            }
+        });
+        let err = fetch_with(&cached_authkey(), None, &[("301", &url)], &[])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "CACHE_ACCOUNT_MISMATCH");
+
+        // 没有 UID 的记录无法确认归属。
+        let (url, _requests) = fake_service(|_| {
+            let mut unknown = item(1, "301");
+            unknown["uid"] = json!("");
+            envelope(vec![unknown])
+        });
+        let err = fetch_with(&cached_authkey(), Some(UID), &[("301", &url)], &[])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "INVALID_RESPONSE");
+    }
+
+    #[tokio::test]
     async fn requests_are_spaced_out() {
         let (url, requests) = fake_service(|query| paged(query, 1, 21));
         let http = Client::builder().no_proxy().build().unwrap();
@@ -458,6 +599,7 @@ mod tests {
             &http,
             &authkey(),
             Game::Genshin,
+            None,
             &HashMap::new(),
             &sources,
             interval,

@@ -30,6 +30,8 @@ pub enum CommandError {
     QrLoginNotFound,
     #[error("不支持的游戏：{0}")]
     InvalidGame(String),
+    #[error("不支持的抽卡记录同步方式：{0}")]
+    InvalidGachaMode(String),
     #[error("{game}刚刚同步过，请在 {retry_after_secs} 秒后再试")]
     Cooldown { game: Game, retry_after_secs: u64 },
     #[error("{0}正在同步，请稍候")]
@@ -52,6 +54,7 @@ impl CommandError {
             Self::QrImage(_) => "QR_IMAGE",
             Self::QrLoginNotFound => "QR_LOGIN_NOT_FOUND",
             Self::InvalidGame(_) => "INVALID_GAME",
+            Self::InvalidGachaMode(_) => "INVALID_GACHA_MODE",
             Self::Cooldown { .. } => "SYNC_COOLDOWN",
             Self::SyncInProgress(_) => "SYNC_IN_PROGRESS",
             Self::NoSnapshot(_) => "NO_SNAPSHOT",

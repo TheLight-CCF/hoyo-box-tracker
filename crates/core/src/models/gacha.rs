@@ -1,6 +1,6 @@
 //! 抽卡记录（祈愿 / 跃迁）及其统计结果。
 
-use std::fmt;
+use std::{collections::HashMap, fmt};
 
 use serde::{Deserialize, Serialize};
 
@@ -34,9 +34,46 @@ pub fn gacha_id_order(id: &str) -> (usize, &str) {
     (id.len(), id)
 }
 
+/// 本地各账号、各卡池最新的流水号：UID → [`GachaRecord::pool_key`] → 流水号。
+pub type LatestGachaIds = HashMap<String, HashMap<String, String>>;
+
+/// 访问凭证的来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GachaSource {
+    /// 用扫码登录保存的 stoken 换取。
+    Stoken,
+    /// 取自本机游戏的网页缓存。
+    Cache,
+}
+
+/// 同步抽卡记录时使用哪种来源。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GachaSyncMode {
+    /// 先用 stoken，它不可用时改读游戏缓存。
+    #[default]
+    Auto,
+    Stoken,
+    Cache,
+}
+
+impl GachaSyncMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Stoken, Self::Cache];
+
+    /// 与序列化结果一致的标识。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Stoken => "stoken",
+            Self::Cache => "cache",
+        }
+    }
+}
+
 /// 访问抽卡记录接口的临时凭证。
 ///
-/// 凭证的来源（目前是用 stoken 换取）与之后的拉取、存储和统计无关，新增来源时只需要生成本结构。
+/// 凭证的来源（见 [`GachaSource`]）与之后的拉取、存储和统计无关。
 /// 任何人凭 `authkey` 都能读取该角色的抽卡记录，因此 `Debug` 已脱敏，并且不实现 `Display` 与
 /// `Serialize`，防止进入日志、错误信息或前端。
 #[derive(Clone)]
@@ -46,9 +83,10 @@ pub struct GachaAuthKey {
     pub authkey_ver: String,
     pub sign_type: String,
     pub game_biz: String,
+    /// 区服；来源中没有时为空。
     pub region: String,
-    /// 凭证所属的游戏角色。
-    pub uid: String,
+    /// 凭证所属的游戏角色。游戏缓存中没有 UID，此时为 `None`，只能从返回的记录得知。
+    pub uid: Option<String>,
 }
 
 impl fmt::Debug for GachaAuthKey {
@@ -118,10 +156,19 @@ mod tests {
             sign_type: "2".to_owned(),
             game_biz: "hk4e_cn".to_owned(),
             region: "cn_gf01".to_owned(),
-            uid: "100000001".to_owned(),
+            uid: Some("100000001".to_owned()),
         };
         assert_eq!(format!("{authkey:?}"), "GachaAuthKey(***)");
         assert_eq!(format!("{:?}", Some(authkey)), "Some(GachaAuthKey(***))");
+    }
+
+    #[test]
+    fn mode_identifier_matches_serialization() {
+        for mode in GachaSyncMode::ALL {
+            assert_eq!(serde_json::to_value(mode).unwrap(), mode.as_str());
+        }
+        assert_eq!(serde_json::to_value(GachaSource::Cache).unwrap(), "cache");
+        assert_eq!(serde_json::to_value(GachaSource::Stoken).unwrap(), "stoken");
     }
 
     #[test]

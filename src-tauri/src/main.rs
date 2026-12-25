@@ -10,7 +10,7 @@ mod state;
 
 use std::{error::Error, io, process::ExitCode};
 
-use hoyo_box_core::paths::app_root;
+use hoyo_box_core::{gacha_cache::default_log_root, paths::app_root};
 use tracing_subscriber::EnvFilter;
 
 use crate::state::AppState;
@@ -34,7 +34,7 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Box<dyn Error>> {
     // 在此完成可能失败的初始化，不要放进 Tauri 的 setup 钩子：钩子返回错误会导致 panic。
-    let state = AppState::new(&app_root()?)?;
+    let state = AppState::new(&app_root()?, default_log_root())?;
     commands::register(tauri::Builder::default(), state).run(tauri::generate_context!())?;
     Ok(())
 }

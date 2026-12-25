@@ -3,7 +3,7 @@
 //! 写入口只有两个：[`Database::record`] 先与最新快照对比，没有变化就不新增记录；
 //! [`Database::upsert_gacha_records`] 忽略已有的抽卡记录。
 
-use std::{collections::HashMap, fs, io, path::Path};
+use std::{fs, io, path::Path};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Serialize, Serializer};
@@ -13,7 +13,7 @@ use thiserror::Error;
 use crate::{
     engine::{carry_over, diff},
     fetcher::serialize_error,
-    models::{AccountSnapshot, DiffEvent, GachaRecord, Game},
+    models::{AccountSnapshot, DiffEvent, GachaRecord, Game, LatestGachaIds},
 };
 
 /// 相对于 [`crate::paths::app_root`] 的默认数据库位置。
@@ -316,24 +316,27 @@ impl Database {
         Ok(records.collect::<Result<_, _>>()?)
     }
 
-    /// 该账号各卡池（以 `pool_key` 为键）最新的流水号，用于增量拉取。
-    pub fn latest_gacha_ids(
-        &self,
-        game: Game,
-        uid: &str,
-    ) -> Result<HashMap<String, String>, DbError> {
+    /// 某款游戏各账号、各卡池最新的流水号，用于增量拉取。
+    ///
+    /// 一次取出全部账号：从游戏缓存同步时，收到第一条记录后才知道属于哪个账号。
+    pub fn latest_gacha_ids(&self, game: Game) -> Result<LatestGachaIds, DbError> {
         let mut statement = self.conn.prepare(
-            "SELECT pool_key, id FROM (
-                 SELECT pool_key, id, ROW_NUMBER() OVER (
-                     PARTITION BY pool_key ORDER BY LENGTH(id) DESC, id DESC
+            "SELECT uid, pool_key, id FROM (
+                 SELECT uid, pool_key, id, ROW_NUMBER() OVER (
+                     PARTITION BY uid, pool_key ORDER BY LENGTH(id) DESC, id DESC
                  ) AS position
-                 FROM gacha_records WHERE game = ?1 AND uid = ?2
+                 FROM gacha_records WHERE game = ?1
              ) WHERE position = 1",
         )?;
-        let ids = statement.query_map(params![game.as_str(), uid], |row| {
-            Ok((row.get(0)?, row.get(1)?))
+        let rows = statement.query_map([game.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
-        Ok(ids.collect::<Result<_, _>>()?)
+        let mut latest = LatestGachaIds::new();
+        for row in rows {
+            let (uid, pool_key, id): (String, String, String) = row?;
+            latest.entry(uid).or_default().insert(pool_key, id);
+        }
+        Ok(latest)
     }
 
     /// 该账号最近一次同步抽卡记录的时间（毫秒时间戳）；从未同步过时返回 `None`。
@@ -708,7 +711,7 @@ mod tests {
         const GAME: Game = Game::Genshin;
         let mut db = memory();
         assert_eq!(db.last_gacha_synced_at(GAME, UID).unwrap(), None);
-        assert!(db.latest_gacha_ids(GAME, UID).unwrap().is_empty());
+        assert!(db.latest_gacha_ids(GAME).unwrap().is_empty());
 
         let first = [
             gacha("1000", "301", "甲"),
@@ -717,8 +720,8 @@ mod tests {
         ];
         assert_eq!(db.upsert_gacha_records(GAME, UID, 1, &first).unwrap(), 3);
         let latest = |db: &Database| {
-            let ids = db.latest_gacha_ids(GAME, UID).unwrap();
-            let mut ids: Vec<_> = ids.into_iter().collect();
+            let mut accounts = db.latest_gacha_ids(GAME).unwrap();
+            let mut ids: Vec<_> = accounts.remove(UID).unwrap().into_iter().collect();
             ids.sort();
             ids
         };
@@ -768,7 +771,14 @@ mod tests {
             OTHER
         );
         assert!(db.gacha_records(Game::StarRail, UID).unwrap().is_empty());
-        assert!(db.latest_gacha_ids(Game::StarRail, UID).unwrap().is_empty());
+        let accounts = |game| {
+            let latest = db.latest_gacha_ids(game).unwrap();
+            let mut accounts: Vec<_> = latest.into_keys().collect();
+            accounts.sort();
+            accounts
+        };
+        assert_eq!(accounts(Game::Genshin), [UID, OTHER]);
+        assert_eq!(accounts(Game::StarRail), [OTHER]);
         assert_eq!(db.last_gacha_synced_at(Game::StarRail, UID).unwrap(), None);
 
         let last_uid = |game| db.last_gacha_uid(game).unwrap();

@@ -12,6 +12,7 @@ export const GAMES = {
     refinement: "精炼",
     talent: "天赋",
     equip: "圣遗物",
+    wish: "祈愿",
     elements: {
       Pyro: "火",
       Hydro: "水",
@@ -77,6 +78,7 @@ export const GAMES = {
     refinement: "叠影",
     talent: "行迹",
     equip: "遗器",
+    wish: "跃迁",
     elements: {
       physical: "物理",
       fire: "火",

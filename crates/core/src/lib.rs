@@ -8,6 +8,7 @@ pub mod config;
 pub mod db;
 pub mod engine;
 pub mod fetcher;
+pub mod gacha_cache;
 pub mod models;
 pub mod paths;
 pub mod sync;

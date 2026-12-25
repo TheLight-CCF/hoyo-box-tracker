@@ -6,7 +6,8 @@
 const { invoke } = window.__TAURI__.core;
 
 export const syncGame = (game) => invoke("sync_game", { game });
-export const syncGacha = (game) => invoke("sync_gacha", { game });
+/** `mode` 为 `auto`（先用登录凭证，不可用时改读游戏缓存）、`stoken` 或 `cache`。 */
+export const syncGacha = (game, mode = "auto") => invoke("sync_gacha", { game, mode });
 export const startQrLogin = () => invoke("start_qr_login");
 export const pollQrLogin = (ticket) => invoke("poll_qr_login", { ticket });
 

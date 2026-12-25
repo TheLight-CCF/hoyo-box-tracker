@@ -270,7 +270,7 @@ impl MhyAuth {
             sign_type: data_str(&envelope, "/sign_type")?,
             game_biz: role.game_biz.clone(),
             region: role.region.clone(),
-            uid: uid.to_owned(),
+            uid: Some(uid.to_owned()),
         })
     }
 
@@ -848,9 +848,10 @@ mod tests {
         assert_eq!(authkey.authkey, "SECRET+key==");
         assert_eq!((&*authkey.authkey_ver, &*authkey.sign_type), ("1", "2"));
         assert_eq!(
-            [&authkey.game_biz, &authkey.region, &authkey.uid],
-            ["hk4e_cn", "region-of-100000001", "100000001"]
+            [&authkey.game_biz, &authkey.region],
+            ["hk4e_cn", "region-of-100000001"]
         );
+        assert_eq!(authkey.uid.as_deref(), Some("100000001"));
         assert!(!format!("{authkey:?}").contains("SECRET"));
         assert_eq!(
             requests.recv_timeout(Duration::from_secs(5)).unwrap(),

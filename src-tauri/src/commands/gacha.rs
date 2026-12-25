@@ -9,20 +9,23 @@ use std::{
 use hoyo_box_core::{
     db::DbError,
     engine::summarize_gacha,
-    models::{GachaOverview, GachaRecord, Game},
-    sync::{SyncError, fetch_gacha},
+    fetcher::FetchedGacha,
+    models::{GachaOverview, GachaSource, GachaSyncMode, Game, LatestGachaIds},
+    sync::SyncError,
 };
 use serde::Serialize;
 use tauri::State;
 
 use super::parse_game;
 use crate::{
-    error::CommandResult,
+    error::{CommandError, CommandResult},
     state::{AppState, local_gacha_uid},
 };
 
 #[derive(Debug, Serialize)]
 pub struct GachaSyncReport {
+    /// 实际使用的访问凭证来源。
+    source: GachaSource,
     /// 本次新增的条数。
     added: usize,
     /// 本地保存的总条数。
@@ -60,35 +63,47 @@ pub fn get_gacha_summary(state: State<'_, AppState>, game: String) -> CommandRes
     })
 }
 
-/// 联网同步一款游戏的抽卡记录。只由用户点击「同步抽卡」触发，冷却与角色同步各自独立。
+/// 联网同步一款游戏的抽卡记录。只由用户点击触发，冷却与角色同步各自独立，但不区分 `mode`。
+///
+/// `mode` 为 `auto`（默认）、`stoken` 或 `cache`，见 [`GachaSyncMode`]。
 #[tauri::command]
 pub async fn sync_gacha(
     state: State<'_, AppState>,
     game: String,
+    mode: Option<String>,
 ) -> CommandResult<GachaSyncReport> {
     let game = parse_game(&game)?;
-    let state = state.inner();
-    sync(state, game, |uid, latest_ids| async move {
-        fetch_gacha(&state.auth, game, &uid, &latest_ids).await
+    let mode = parse_mode(mode)?;
+    sync(&state, game, |latest_ids| {
+        state.fetch_gacha(game, mode, latest_ids)
     })
     .await
 }
 
-/// 冷却检查 → 确认账号与数据库 → 拉取 → 保存。前两步不通过时不会执行 `fetch`。
+fn parse_mode(mode: Option<String>) -> CommandResult<GachaSyncMode> {
+    let Some(mode) = mode else {
+        return Ok(GachaSyncMode::default());
+    };
+    GachaSyncMode::ALL
+        .into_iter()
+        .find(|known| known.as_str() == mode)
+        .ok_or(CommandError::InvalidGachaMode(mode))
+}
+
+/// 冷却检查 → 确认数据库可用 → 拉取 → 保存。前两步不通过时不会执行 `fetch`。
 ///
-/// `fetch` 的参数是游戏角色的 UID，以及各卡池本地最新的流水号。
+/// `fetch` 的参数是本地已有的最新流水号。
 pub(super) async fn sync<F>(
     state: &AppState,
     game: Game,
-    fetch: impl FnOnce(String, HashMap<String, String>) -> F,
+    fetch: impl FnOnce(LatestGachaIds) -> F,
 ) -> CommandResult<GachaSyncReport>
 where
-    F: Future<Output = Result<Vec<GachaRecord>, SyncError>>,
+    F: Future<Output = Result<(GachaSource, FetchedGacha), SyncError>>,
 {
     let permit = state.gacha_cooldown.acquire(game)?;
-    let uid = state.gacha_uid(game)?;
-    let latest_ids = state.with_db(|db| db.latest_gacha_ids(game, &uid))?;
-    let records = fetch(uid.clone(), latest_ids).await.inspect_err(|err| {
+    let latest_ids = state.with_db(|db| db.latest_gacha_ids(game))?;
+    let (source, FetchedGacha { uid, records }) = fetch(latest_ids).await.inspect_err(|err| {
         tracing::warn!(
             game = game.as_str(),
             code = err.code(),
@@ -98,12 +113,29 @@ where
     permit.start_cooldown();
 
     let synced_at = now_millis();
+    // 从游戏缓存同步而接口没有返回任何记录时，不知道属于哪个角色，也就没有可以保存的内容。
+    let Some(uid) = uid else {
+        tracing::info!(game = game.as_str(), ?source, "没有查询到抽卡记录");
+        return Ok(GachaSyncReport {
+            source,
+            added: 0,
+            total: 0,
+            synced_at,
+        });
+    };
     let (added, total) = state.with_db(|db| {
         let added = db.upsert_gacha_records(game, &uid, synced_at, &records)?;
         Ok::<_, DbError>((added, db.gacha_records(game, &uid)?.len()))
     })?;
-    tracing::info!(game = game.as_str(), added, total, "抽卡记录同步完成");
+    tracing::info!(
+        game = game.as_str(),
+        ?source,
+        added,
+        total,
+        "抽卡记录同步完成"
+    );
     Ok(GachaSyncReport {
+        source,
         added,
         total,
         synced_at,

@@ -10,8 +10,9 @@ use hoyo_box_core::{
     avatars::{AvatarCache, DEFAULT_AVATAR_DIR},
     config::{AuthStatus, ConfigError},
     db::{DEFAULT_DB_PATH, Database, DbError},
-    models::{AccountSnapshot, Game},
-    sync::{SyncError, fetch_snapshot, gacha_uid},
+    fetcher::FetchedGacha,
+    models::{AccountSnapshot, GachaSource, GachaSyncMode, Game, LatestGachaIds},
+    sync::{SyncError, fetch_gacha, fetch_snapshot},
 };
 
 use crate::{cooldown::CooldownLock, error::CommandResult};
@@ -24,6 +25,8 @@ pub struct AppState {
     /// 抽卡记录同步的冷却，与角色同步互不影响。
     pub gacha_cooldown: CooldownLock,
     env_file: PathBuf,
+    /// 游戏存放日志的目录，从中找到游戏的网页缓存。
+    game_log_root: Option<PathBuf>,
     db_path: PathBuf,
     /// 首次使用时才打开。这样即使数据库损坏，窗口也能启动并把错误展示给用户。
     db: Mutex<Option<Database>>,
@@ -33,7 +36,10 @@ pub struct AppState {
 
 impl AppState {
     /// `root` 是 `data/` 与 `.env` 所在的目录，见 [`hoyo_box_core::paths::app_root`]。
-    pub fn new(root: &Path) -> Result<Self, AuthError> {
+    ///
+    /// `game_log_root` 见 [`hoyo_box_core::gacha_cache::default_log_root`]。它必须由调用方指定，
+    /// 以免测试读取到本机真实的游戏缓存并因此联网。
+    pub fn new(root: &Path, game_log_root: Option<PathBuf>) -> Result<Self, AuthError> {
         let store = CredentialStore::new(root.join(DEFAULT_CREDENTIALS_PATH));
         Ok(Self {
             auth: MhyAuth::new(store)?,
@@ -41,6 +47,7 @@ impl AppState {
             cooldown: CooldownLock::default(),
             gacha_cooldown: CooldownLock::default(),
             env_file: root.join(".env"),
+            game_log_root,
             db_path: root.join(DEFAULT_DB_PATH),
             db: Mutex::default(),
             qr_login: Mutex::default(),
@@ -56,9 +63,23 @@ impl AppState {
         fetch_snapshot(&self.auth, &self.env_file, game).await
     }
 
-    /// 同步抽卡记录所用的 UID；没有登录或缺少所需的凭证时报错，不联网。
-    pub fn gacha_uid(&self, game: Game) -> Result<String, SyncError> {
-        gacha_uid(&self.auth, &self.env_file, game)
+    /// 联网拉取某款游戏的新抽卡记录。调用前须取得 `gacha_cooldown` 的许可。
+    pub async fn fetch_gacha(
+        &self,
+        game: Game,
+        mode: GachaSyncMode,
+        latest_ids: LatestGachaIds,
+    ) -> Result<(GachaSource, FetchedGacha), SyncError> {
+        let log_root = self.game_log_root.as_deref();
+        fetch_gacha(
+            &self.auth,
+            &self.env_file,
+            log_root,
+            game,
+            mode,
+            &latest_ids,
+        )
+        .await
     }
 
     pub fn with_db<T, E: From<DbError>>(
@@ -118,16 +139,18 @@ pub fn local_uid(db: &Database, auth: &AuthStatus, game: Game) -> Result<Option<
     }
 }
 
-/// 查询本地抽卡记录时对应的 UID，规则与 [`local_uid`] 相同。
+/// 查询本地抽卡记录时对应的 UID，没有时返回 `None`。
+///
+/// 优先使用当前账号绑定的角色。没有登录，或登录的账号没有绑定这款游戏的角色时，是最近同步过
+/// 抽卡记录的角色：从游戏缓存同步并不需要登录。
 pub fn local_gacha_uid(
     db: &Database,
     auth: &AuthStatus,
     game: Game,
 ) -> Result<Option<String>, DbError> {
-    if auth.logged_in {
-        Ok(auth.uid(game).map(str::to_owned))
-    } else {
-        db.last_gacha_uid(game)
+    match auth.uid(game) {
+        Some(uid) => Ok(Some(uid.to_owned())),
+        None => db.last_gacha_uid(game),
     }
 }
 

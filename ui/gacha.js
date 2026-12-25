@@ -1,12 +1,16 @@
 // 抽卡历史：各卡池的保底进度、统计，以及每个五星用了多少抽。
 //
-// 平时只读取本地数据，点击「同步抽卡」才会访问米游社。它的冷却与命令栏的角色同步各自独立。
+// 平时只读取本地数据，点击「同步抽卡」或「读游戏缓存」才会联网。二者共用冷却，与命令栏的角色
+// 同步各自独立。
 
 import { avatar } from "./components.js";
 import { formatTime, h, icon, notice } from "./dom.js";
 import { GAMES, luckLevel } from "./games.js";
 import { getGachaSummary, syncGacha } from "./ipc.js";
 import { toast } from "./toast.js";
+
+/** 与游戏缓存有关的错误。未登录时，扫码登录是另一条可行的途径。 */
+const CACHE_ERRORS = ["GAME_CACHE_NOT_FOUND", "GACHA_URL_NOT_FOUND", "AUTHKEY_EXPIRED"];
 
 /** `session` 提供登录状态与登录操作，见 main.js。 */
 export function createGacha(game, session) {
@@ -19,44 +23,61 @@ export function createGacha(game, session) {
 
   const tabs = h("div", { class: "tabs", role: "group", "aria-label": "卡池" });
   const syncedAt = h("span", { class: "muted" });
-  const syncButton = h("button", { class: "button", onclick: sync }, icon("sync"), h("span"));
-  const toolbar = h("div", { class: "toolbar gacha-toolbar" }, tabs, syncedAt, syncButton);
+  const syncButton = h(
+    "button",
+    { class: "button sync", onclick: () => sync("auto") },
+    icon("sync"),
+    h("span"),
+  );
+  const cacheButton = h(
+    "button",
+    {
+      class: "button",
+      title: "直接读取本机游戏内打开「历史记录」后的本地缓存",
+      onclick: () => sync("cache"),
+    },
+    "读游戏缓存",
+  );
+  const toolbar = h(
+    "div",
+    { class: "toolbar gacha-toolbar" },
+    tabs,
+    h("div", { class: "actions" }, syncedAt, syncButton, cacheButton),
+  );
   const pane = h("div", { class: "scroll gacha" });
 
   // —— 同步 ——
 
   /** 冷却期间每秒刷新一次倒计时，只在本地计时，不会查询后端。 */
-  function renderSyncButton() {
+  function renderSyncButtons() {
     clearTimeout(cooldownTimer);
     const remaining = cooldownEnd - performance.now();
     const seconds = Math.ceil(remaining / 1000);
-    const loggedOut = session.isLoggedOut();
     let label = "同步抽卡";
     if (syncing) label = "同步中";
-    else if (loggedOut) label = "扫码登录";
     else if (seconds > 0) label = `冷却 ${seconds} 秒`;
     syncButton.querySelector("span").textContent = label;
     syncButton.dataset.busy = syncing;
-    syncButton.disabled = syncing || (seconds > 0 && !loggedOut);
-    if (seconds > 0) cooldownTimer = setTimeout(renderSyncButton, remaining % 1000 || 1000);
+    syncButton.disabled = cacheButton.disabled = syncing || seconds > 0;
+    if (seconds > 0) cooldownTimer = setTimeout(renderSyncButtons, remaining % 1000 || 1000);
   }
 
-  /** 只由用户点击触发。 */
-  async function sync() {
+  /** 只由用户点击触发。`mode` 见 ipc.js 的 syncGacha。 */
+  async function sync(mode) {
     if (syncing) return;
-    if (session.isLoggedOut()) {
-      session.logIn();
-      return;
-    }
     syncing = true;
-    renderSyncButton();
+    renderSyncButtons();
     const { name } = GAMES[game];
     try {
-      const { added, total } = await syncGacha(game);
+      const { source, added, total } = await syncGacha(game, mode);
+      const done = source === "cache" ? "已从游戏缓存同步" : "已同步";
       const result = added > 0 ? `新增 ${added} 条` : "没有新的记录";
-      toast(`${name}抽卡记录已同步，${result}，共 ${total} 条`);
+      toast(`${name}抽卡记录${done}，${result}，共 ${total} 条`);
     } catch (err) {
-      const action = session.canFixByLogin(err.code) && { label: "扫码登录", run: session.logIn };
+      const canLogIn =
+        session.canFixByLogin(err.code) ||
+        (mode === "auto" && session.isLoggedOut() && CACHE_ERRORS.includes(err.code));
+      const action = canLogIn && { label: "扫码登录", run: session.logIn };
       toast(`${name}抽卡记录同步失败：${err.message}`, { error: true, action });
     }
     syncing = false;
@@ -80,10 +101,12 @@ export function createGacha(game, session) {
   }
 
   function render() {
-    const { pools, last_synced_at: millis } = overview;
+    const { pools, uid, last_synced_at: millis } = overview;
     const hasRecords = pools.some((pool) => pool.total_pulls > 0);
     syncedAt.textContent = millis ? `${formatTime(millis)} 同步` : "从未同步";
-    renderSyncButton();
+    // 未登录时，抽卡记录与角色列表可能属于不同的账号。
+    syncedAt.title = uid ? `UID ${uid}` : "";
+    renderSyncButtons();
     tabs.hidden = !hasRecords;
     if (!hasRecords) {
       pane.replaceChildren(emptyNotice(millis !== null));
@@ -106,19 +129,13 @@ export function createGacha(game, session) {
   }
 
   function emptyNotice(synced) {
-    if (session.isLoggedOut()) {
-      return notice(
-        "还没有抽卡记录",
-        "先用米游社 App 扫码登录，再点击「同步抽卡」，就能看到每个五星用了多少抽。",
-        h("button", { class: "button primary", onclick: sync }, "扫码登录"),
-      );
-    }
     if (synced) {
       return notice("没有查询到抽卡记录", "游戏只提供近期的记录，抽卡之后也可能要过一段时间才能查到。");
     }
+    const { wish } = GAMES[game];
     return notice(
       "还没有抽卡记录",
-      "点击「同步抽卡」，读取游戏保留的全部近期记录。记录较多时需要等待一会儿，之后只会读取新增的部分。",
+      `直接点击「同步抽卡」；或者先在本机的游戏内打开「${wish} → 历史记录」，再点击「读游戏缓存」，无需登录。首次同步需要等待一会儿。`,
       h("button", { class: "button primary", onclick: () => syncButton.click() }, "同步抽卡"),
     );
   }

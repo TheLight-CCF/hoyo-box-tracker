@@ -30,8 +30,14 @@ pub enum FetchError {
         "无权查看该 UID 的战绩，请确认 UID 属于当前账号且战绩已公开（retcode {retcode}：{message}）"
     )]
     DataNotAccessible { retcode: i64, message: String },
-    #[error("抽卡记录的访问凭证无效或已过期，请重新同步（retcode {retcode}：{message}）")]
+    #[error(
+        "抽卡记录的访问凭证无效或已过期，请在游戏内重新打开「历史记录」，再点击「读游戏缓存」（retcode {retcode}：{message}）"
+    )]
     AuthKeyExpired { retcode: i64, message: String },
+    #[error(
+        "游戏缓存中的抽卡记录属于另一个 UID，请在游戏内换成当前登录的角色并重新打开「历史记录」，或先在本程序中退出登录"
+    )]
+    CacheAccountMismatch,
     #[error("米游社返回错误（retcode {retcode}：{message}）")]
     Api { retcode: i64, message: String },
     #[error("米游社返回 HTTP {0}")]
@@ -67,6 +73,7 @@ impl FetchError {
             Self::RateLimited { .. } => "RATE_LIMITED",
             Self::DataNotAccessible { .. } => "DATA_NOT_ACCESSIBLE",
             Self::AuthKeyExpired { .. } => "AUTHKEY_EXPIRED",
+            Self::CacheAccountMismatch => "CACHE_ACCOUNT_MISMATCH",
             Self::Api { .. } => "API_ERROR",
             Self::HttpStatus(_) => "HTTP_STATUS",
             Self::Network(_) => "NETWORK_ERROR",
