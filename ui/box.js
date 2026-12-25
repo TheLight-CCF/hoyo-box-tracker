@@ -1,11 +1,17 @@
 // 角色列表：搜索、筛选与选择。筛选只切换卡片的显隐，不重建列表。
 
-import { avatar, elementBadge, gem, rankPill, setBadge } from "./components.js";
+import { avatar, elementBadge, gem, rankPill } from "./components.js";
 import { h, icon, notice } from "./dom.js";
-import { GAMES, shortSetName } from "./games.js";
+import { GAMES, activePieces } from "./games.js";
 
 /** 按下与松开的距离超过该像素数时，视为拖选文字而不是点击。 */
 const DRAG_THRESHOLD = 4;
+
+/** 套装名称滚动的速度（像素 / 秒），以及单程的最短时间（秒）。 */
+const MARQUEE_SPEED = 40;
+const MARQUEE_MIN_SECONDS = 1.6;
+/** 单程中实际移动的时间占比，其余是两端的停顿，与 views.css 的 marquee 动画一致。 */
+const MARQUEE_MOVING = 0.7;
 
 /** 可选的排序依据，均由高到低。后端给出的顺序依次按等级、星级、命座 / 星魂，相同时也以此为准。 */
 const SORT_KEYS = {
@@ -313,7 +319,7 @@ export function createBox(game, { onSelect }) {
 }
 
 function createCard(game, character) {
-  const { id, name, element, rank, level, weapon_info: weapon, sets, panel } = character;
+  const { id, name, element, rank, level, weapon_info: weapon, panel } = character;
   const terms = GAMES[game];
   const pieces = character.equip_count;
   const refinement = weapon && `${terms.refinement[0]}${weapon.refinement}`;
@@ -335,15 +341,7 @@ function createCard(game, character) {
         ? [gem(weapon.rarity), h("span", {}, weapon.name), h("small", {}, refinement)]
         : h("span", { class: "muted" }, `未装备${terms.weapon}`),
     ),
-    h(
-      "div",
-      { class: "sets" },
-      sets.length > 0
-        ? sets.map(({ name, count }) =>
-            setBadge({ name, count, label: sets.length > 1 ? shortSetName(game, name) : name }),
-          )
-        : h("span", { class: "muted" }, pieces > 0 ? `散件 ${pieces} 件` : `未装备${terms.equip}`),
-    ),
+    talentLine(terms, character.talents),
     h(
       "dl",
       { class: "quick-stats" },
@@ -351,6 +349,58 @@ function createCard(game, character) {
         const stat = panel.find((entry) => entry.property_type === type);
         return h("div", {}, h("dt", {}, label), h("dd", {}, stat?.value.replace("%", "") ?? "–"));
       }),
+      setLine(terms, character),
     ),
   );
+}
+
+/** 天赋 / 行迹的实际等级，如「天赋 1/9/12」，含命座 / 星魂加成的以天蓝色显示。 */
+function talentLine({ talent }, talents) {
+  const breakdown = talents.map(
+    ({ kind, level, bonus }) => `${kind} ${level}${bonus > 0 ? `+${bonus}` : ""}`,
+  );
+  const levels = talents.map(({ level, bonus }, index) => [
+    index > 0 && h("i", {}, "/"),
+    h("b", { "data-boosted": bonus > 0 }, level + bonus),
+  ]);
+  return h(
+    "div",
+    { class: "card-talents", title: breakdown.join(" · ") || null },
+    h("span", { class: "muted" }, talent),
+    talents.length > 0 ? levels : "–",
+  );
+}
+
+/** 已激活的套装，占据最后一行余下的两列。放不下时以省略号结尾，悬停时左右滚动。 */
+function setLine({ equip }, { sets, equip_count: pieces }) {
+  const active = sets.map(({ name, count }) => [name, `${activePieces(count)}件`]);
+  const idle = pieces > 0 ? `散件 ${pieces} 件` : `未装备${equip}`;
+  const track = h(
+    "dd",
+    { class: active.length === 0 && "muted" },
+    active.length > 0
+      ? active.map(([name, count], index) => [index > 0 && " + ", `${name} `, h("b", {}, count)])
+      : idle,
+  );
+  return h(
+    "div",
+    {
+      class: "card-sets",
+      title: active.map((set) => set.join(" ")).join(" + ") || idle,
+      onpointerenter: ({ currentTarget }) => startMarquee(currentTarget, track),
+      onpointerleave: ({ currentTarget }) => delete currentTarget.dataset.scrolling,
+    },
+    track,
+  );
+}
+
+/** 只有内容确实放不下时才滚动。 */
+function startMarquee(container, track) {
+  const overflow = track.scrollWidth - container.clientWidth;
+  if (overflow <= 1) return;
+  const seconds = Math.max(overflow / MARQUEE_SPEED / MARQUEE_MOVING, MARQUEE_MIN_SECONDS);
+  // 安全策略不允许在 HTML 中写 style 属性，只能通过脚本设置。
+  container.style.setProperty("--marquee-shift", `${-overflow}px`);
+  container.style.setProperty("--marquee-duration", `${seconds.toFixed(2)}s`);
+  container.dataset.scrolling = true;
 }

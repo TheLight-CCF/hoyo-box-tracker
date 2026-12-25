@@ -88,7 +88,7 @@
   grid:
     "avatar title" 20px
     "avatar weapon" 19px
-    "avatar sets" 19px
+    "avatar talents" 19px
     "stats stats" auto
     / 56px minmax(0, 1fr);
   column-gap: 10px;
@@ -138,21 +138,30 @@
     }
   }
 
-  .sets {
-    gap: 7px;
+  /* 含多个行迹时可能放不下，因此不用弹性布局，才能以省略号结尾 */
+  > div.card-talents {
+    display: block;
+    overflow: hidden;
     font-size: 12px;
+    line-height: 19px;
+    text-overflow: ellipsis;
 
-    /* 并列多个套装时省去「件」字；宽度仍不够时，只压缩较长的名称 */
-    .set-badge:not(:only-child) {
-      min-width: calc-size(max-content, min(size, 60px));
-
-      small {
-        display: none;
-      }
+    .muted {
+      margin-right: 5px;
     }
 
-    &:has(:nth-child(3)) .set-badge {
-      min-width: calc-size(max-content, min(size, 36px));
+    i {
+      margin: 0 1px;
+      color: var(--text-3);
+      font-style: normal;
+    }
+
+    b {
+      font-weight: 400;
+    }
+
+    [data-boosted] {
+      color: var(--boost);
     }
   }
 
@@ -181,6 +190,32 @@
     }
   }
 
+  .quick-stats > .card-sets {
+    display: block;
+    grid-column: 2 / -1;
+    min-width: 0;
+    overflow: hidden;
+
+    dd {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    b {
+      color: var(--accent);
+      font-weight: 400;
+    }
+  }
+
+  /* 悬停时由 box.js 判断是否放不下，并给出滚动的距离与时间。系统要求减少动态效果时保持省略号 */
+  @media (prefers-reduced-motion: no-preference) {
+    .card-sets[data-scrolling] dd {
+      overflow: visible;
+      text-overflow: clip;
+      animation: marquee var(--marquee-duration) ease-in-out infinite alternate;
+    }
+  }
+
   /* 没有装备时面板没有参考价值 */
   &[data-bare] .quick-stats > * > * {
     color: var(--text-3);
@@ -194,6 +229,19 @@
   &[aria-selected="true"] {
     border-color: var(--accent-line);
     background: color-mix(in oklab, var(--accent) 10%, var(--surface-2));
+  }
+}
+
+/* 两端各停顿片刻，移动占 70% 的时间，与 box.js 的 MARQUEE_MOVING 一致 */
+@keyframes marquee {
+  0%,
+  15% {
+    translate: 0;
+  }
+
+  85%,
+  100% {
+    translate: var(--marquee-shift);
   }
 }
 

@@ -45,12 +45,12 @@ export function gem(rarity) {
   return h("i", { class: "gem", "data-rarity": rarity, title: `${rarity} 星` });
 }
 
-/** 套装及其件数。`label` 可以指定简称，悬停时始终显示全名。 */
-export function setBadge({ name, count, label = name }) {
+/** 套装及其件数。 */
+export function setBadge({ name, count }) {
   return h(
     "span",
     { class: "set-badge", title: `${name}，已装备 ${count} 件` },
-    h("span", {}, label),
+    h("span", {}, name),
     h("b", {}, activePieces(count), h("small", {}, "件")),
   );
 }
