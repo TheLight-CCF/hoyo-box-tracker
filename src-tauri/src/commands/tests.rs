@@ -18,8 +18,12 @@ use tauri::{
     webview::InvokeRequest,
 };
 
-use super::{register, sync::sync};
-use crate::state::AppState;
+use super::{
+    query::{export_file_name, write_ai_context_file},
+    register,
+    sync::sync,
+};
+use crate::{error::CommandError, state::AppState};
 
 const UID: &str = "100000001";
 const FURINA: u32 = 10_000_089;
@@ -384,6 +388,17 @@ fn every_failure_is_a_structured_error() {
             json!({ "game": "starrail" }),
             "NO_SNAPSHOT",
         ),
+        // 以下两种情况都在弹出保存对话框之前返回。
+        (
+            "save_ai_context",
+            json!({ "game": "zzz", "default_name": "a.json" }),
+            "INVALID_GAME",
+        ),
+        (
+            "save_ai_context",
+            json!({ "game": "genshin", "default_name": null }),
+            "NO_SNAPSHOT",
+        ),
         (
             "poll_qr_login",
             json!({ "ticket": "unknown" }),
@@ -401,6 +416,49 @@ fn every_failure_is_a_structured_error() {
         app.error_code("get_character_detail", args),
         "CHARACTER_NOT_FOUND"
     );
+}
+
+#[test]
+fn export_file_name_is_safe_and_never_contains_a_uid() {
+    for (requested, expected) in [
+        (
+            Some("hoyo-box-genshin-20261225.json"),
+            "hoyo-box-genshin-20261225.json",
+        ),
+        (Some("box"), "box.json"),
+        (Some("box.JSON"), "box.json"),
+        (Some("box.txt"), "box.txt.json"),
+        (Some(r"..\..\a/b:c*?.json"), "abc.json"),
+        (Some("荧-box\r\n\0.json"), "-box.json"),
+        (None, "hoyo-box-genshin.json"),
+        (Some(""), "hoyo-box-genshin.json"),
+        (Some(".json"), "hoyo-box-genshin.json"),
+        (Some("../.."), "hoyo-box-genshin.json"),
+        (Some("box-100000001.json"), "hoyo-box-genshin.json"),
+    ] {
+        let name = export_file_name(requested, Game::Genshin);
+        assert_eq!(name, expected, "{requested:?}");
+    }
+    assert_eq!(
+        export_file_name(None, Game::StarRail),
+        "hoyo-box-starrail.json"
+    );
+}
+
+#[test]
+fn exported_file_is_utf8_and_write_failures_are_structured() {
+    let app = TestApp::new();
+    let path = app.root.join("导出.json");
+    write_ai_context_file(&path, "更长的旧内容，应当被完整覆盖").unwrap();
+    write_ai_context_file(&path, "{\"角色\":1}\n").unwrap();
+    assert_eq!(fs::read(&path).unwrap(), "{\"角色\":1}\n".as_bytes());
+
+    let missing = app.root.join("missing/box.json");
+    let err = write_ai_context_file(&missing, "{}").unwrap_err();
+    let err = json!(CommandError::from(err));
+    assert_eq!(err["code"], "FILE_WRITE");
+    assert!(err["message"].as_str().unwrap().contains("保存失败"));
+    assert!(!missing.exists());
 }
 
 /// `all` 中各游戏的失败记录在各自的结果里，不会使整条命令失败。

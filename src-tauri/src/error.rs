@@ -1,5 +1,7 @@
 //! IPC 命令统一的错误类型。
 
+use std::io;
+
 use hoyo_box_core::{
     auth::AuthError, config::ConfigError, db::DbError, models::Game, sync::SyncError,
 };
@@ -36,6 +38,8 @@ pub enum CommandError {
     NoSnapshot(Game),
     #[error("本地数据中没有 ID 为 {0} 的角色")]
     CharacterNotFound(u32),
+    #[error("文件保存失败，请检查所选位置能否写入：{0}")]
+    FileWrite(#[from] io::Error),
 }
 
 impl CommandError {
@@ -52,6 +56,7 @@ impl CommandError {
             Self::SyncInProgress(_) => "SYNC_IN_PROGRESS",
             Self::NoSnapshot(_) => "NO_SNAPSHOT",
             Self::CharacterNotFound(_) => "CHARACTER_NOT_FOUND",
+            Self::FileWrite(_) => "FILE_WRITE",
         }
     }
 }

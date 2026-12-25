@@ -16,4 +16,6 @@ export const getCharacterDetail = (game, id) =>
 export const getAvatar = (game, id) => invoke("get_avatar", { game, char_id: id });
 export const getEvents = (game, limit) => invoke("get_events", { game, limit });
 export const exportAiContext = (game) => invoke("export_ai_context", { game });
+export const saveAiContext = (game, defaultName) =>
+  invoke("save_ai_context", { game, default_name: defaultName });
 export const logout = () => invoke("logout");

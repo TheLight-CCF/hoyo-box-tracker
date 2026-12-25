@@ -44,6 +44,43 @@ pub fn ai_context(snapshot: &AccountSnapshot) -> String {
     .to_string()
 }
 
+/// 把 [`ai_context`] 的紧凑 JSON 排成每名角色单独一行，末尾带换行，便于保存为文件后阅读。
+///
+/// 只在 `rows` 的各行之前插入换行，内容与原文完全等价。
+pub fn format_ai_context_lines(compact: &str) -> String {
+    let mut text = String::with_capacity(compact.len() + compact.len() / 32 + 1);
+    let mut depth = 0_usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in compact.chars() {
+        if in_string {
+            // 名称中也可能出现括号，字符串里的内容一律原样保留。
+            match ch {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+        } else {
+            match ch {
+                '"' => in_string = true,
+                '{' | '[' => {
+                    // 只有 `rows` 是数组的数组，因此第二层之内的 `[` 必定是一名角色的开头。
+                    if ch == '[' && depth == 2 {
+                        text.push('\n');
+                    }
+                    depth += 1;
+                }
+                '}' | ']' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+        text.push(ch);
+    }
+    text.push('\n');
+    text
+}
+
 fn row(character: &Character) -> Value {
     let weapon = character.weapon_info.as_ref();
     json!([
@@ -253,5 +290,49 @@ mod tests {
         let snapshot = convert_genshin(&raw, samples::UID, 0).unwrap();
         let context: Value = serde_json::from_str(&ai_context(&snapshot)).unwrap();
         assert_eq!(context["rows"][0][7], "散件×1");
+    }
+
+    /// 核对排版后的文本与原文等价，且每名角色恰好占一行。
+    fn assert_one_line_per_character(snapshot: &AccountSnapshot) {
+        let compact = ai_context(snapshot);
+        let text = format_ai_context_lines(&compact);
+        let context: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(context, serde_json::from_str::<Value>(&compact).unwrap());
+
+        assert!(text.ends_with("]}\n") && !text.ends_with("\n\n"));
+        let lines: Vec<_> = text.lines().collect();
+        let rows = context["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), snapshot.characters.len());
+        assert_eq!(lines.len(), rows.len() + 1, "首行是说明与列名");
+        for (index, (line, row)) in lines[1..].iter().zip(rows).enumerate() {
+            let end = if index + 1 == rows.len() { "]}" } else { "," };
+            let line = line.strip_suffix(end).unwrap();
+            assert_eq!(&serde_json::from_str::<Value>(line).unwrap(), row);
+        }
+    }
+
+    #[test]
+    fn formatted_text_has_one_line_per_character() {
+        for snapshot in [
+            convert_genshin(&samples::genshin(), samples::UID, 0).unwrap(),
+            convert_starrail(&samples::starrail(), samples::UID, 0).unwrap(),
+        ] {
+            assert_one_line_per_character(&snapshot);
+        }
+    }
+
+    #[test]
+    fn formatting_handles_empty_rows_and_brackets_inside_names() {
+        let raw = samples::genshin_raw(vec![samples::genshin_entry()]);
+        let mut snapshot = convert_genshin(&raw, samples::UID, 0).unwrap();
+        for character in snapshot.characters.values_mut() {
+            character.name = r#"a"],["b\"#.to_owned();
+        }
+        assert_one_line_per_character(&snapshot);
+
+        snapshot.characters.clear();
+        assert_one_line_per_character(&snapshot);
+        let text = format_ai_context_lines(&ai_context(&snapshot));
+        assert!(text.ends_with("\"rows\":[]}\n"), "{text}");
     }
 }

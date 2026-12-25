@@ -29,6 +29,7 @@ pub fn register<R: Runtime>(builder: Builder<R>, state: AppState) -> Builder<R> 
             query::get_avatar,
             query::get_events,
             query::export_ai_context,
+            query::save_ai_context,
             query::get_status,
         ])
 }

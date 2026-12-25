@@ -12,7 +12,7 @@ mod roster;
 pub(crate) mod samples;
 mod starrail;
 
-pub use ai_context::ai_context;
+pub use ai_context::{ai_context, format_ai_context_lines};
 pub use diff::{carry_over, diff};
 pub use genshin::convert_genshin;
 pub use hash::build_hash;
