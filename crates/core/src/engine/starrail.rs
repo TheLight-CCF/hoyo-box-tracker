@@ -73,6 +73,8 @@ struct RawLightCone {
     name: String,
     #[serde(default, deserialize_with = "lenient")]
     rarity: u32,
+    #[serde(default, deserialize_with = "lenient")]
+    icon: String,
 }
 
 /// 遗器或位面饰品。
@@ -131,6 +133,7 @@ fn character(raw: RawCharacter, names: &PropertyNames) -> Character {
             id: light_cone.id,
             name: light_cone.name,
             rarity: light_cone.rarity,
+            icon: light_cone.icon,
             level: light_cone.level,
             refinement: light_cone.rank,
         }),
@@ -245,6 +248,7 @@ mod tests {
                 Some(weapon) => {
                     assert_eq!(weapon.id, entry["equip"]["id"], "{name}");
                     assert_eq!(weapon.name, entry["equip"]["name"], "{name}");
+                    assert_eq!(weapon.icon, entry["equip"]["icon"], "{name}");
                     assert_eq!(weapon.level, entry["equip"]["level"], "{name}");
                     assert_eq!(weapon.refinement, entry["equip"]["rank"], "{name}");
                 }

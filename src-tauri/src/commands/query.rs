@@ -84,6 +84,18 @@ pub fn get_avatar(
     Ok(Response::new(image.unwrap_or_default()))
 }
 
+/// 本地缓存的武器 / 光锥图标，内容是 PNG 图片的原始字节；尚未下载时为空。`item_id` 是抽卡统计中的
+/// `weapon_id`。
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn get_item_icon(
+    state: State<'_, AppState>,
+    game: String,
+    item_id: u32,
+) -> CommandResult<Response> {
+    let image = state.avatars.read_item(parse_game(&game)?, item_id);
+    Ok(Response::new(image.unwrap_or_default()))
+}
+
 /// 历史变更事件，由新到旧，最多 `limit` 条。
 #[tauri::command(async)]
 pub fn get_events(

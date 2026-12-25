@@ -2,6 +2,7 @@
 
 mod auth;
 mod gacha;
+mod icons;
 mod query;
 mod sync;
 #[cfg(test)]
@@ -28,6 +29,7 @@ pub fn register<R: Runtime>(builder: Builder<R>, state: AppState) -> Builder<R> 
             query::get_box,
             query::get_character_detail,
             query::get_avatar,
+            query::get_item_icon,
             query::get_events,
             query::export_ai_context,
             query::save_ai_context,

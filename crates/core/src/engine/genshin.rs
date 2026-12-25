@@ -78,6 +78,8 @@ struct RawWeapon {
     name: String,
     #[serde(default, deserialize_with = "lenient")]
     rarity: u32,
+    #[serde(default, deserialize_with = "lenient")]
+    icon: String,
 }
 
 #[derive(Deserialize)]
@@ -130,6 +132,7 @@ fn character(raw: RawCharacter, names: &PropertyNames) -> Character {
             id: weapon.id,
             name: weapon.name,
             rarity: weapon.rarity,
+            icon: weapon.icon,
             level: weapon.level,
             refinement: weapon.affix_level,
         }),
@@ -221,6 +224,7 @@ mod tests {
             assert_eq!(weapon.id, raw_weapon["id"], "{name}");
             assert_eq!(weapon.name, raw_weapon["name"], "{name}");
             assert_eq!(weapon.rarity, raw_weapon["rarity"], "{name}");
+            assert_eq!(weapon.icon, raw_weapon["icon"], "{name}");
             assert_eq!(weapon.level, raw_weapon["level"], "{name}");
             assert_eq!(weapon.refinement, raw_weapon["affix_level"], "{name}");
 
@@ -315,6 +319,7 @@ mod tests {
         let mut entry = samples::genshin_entry();
         entry["base"]["rarity"] = json!("5");
         entry["weapon"]["name"] = json!(null);
+        entry["weapon"]["icon"] = json!(5);
         entry["relics"][0]["set"] = json!("炉火融炼之心");
         entry["constellations"] = json!({ "unexpected": "object" });
         let snapshot =
@@ -323,7 +328,8 @@ mod tests {
         let character = &snapshot.characters[&10_000_007];
         assert_eq!((character.level, character.rank), (80, 1));
         assert_eq!(character.rarity, 0);
-        assert_eq!(character.weapon_info.as_ref().unwrap().name, "");
+        let weapon = character.weapon_info.as_ref().unwrap();
+        assert_eq!((&*weapon.name, &*weapon.icon), ("", ""));
         let BuildDetail::Genshin(build) = &character.detail else {
             panic!("配装类型不符");
         };

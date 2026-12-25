@@ -95,4 +95,9 @@ pub const STARRAIL_FIVE_STAR_POOLS: [(&str, &str); 5] = [
     ("22", "GachaType_CollabEquipmentUp"),
 ];
 
+/// 《原神》武器图鉴，来自米游社「观测枢」，含全部武器的名称与图标。公开接口，不需要任何凭证。
+///
+/// 频道 5 是「武器」。它的上级频道 189 含有全部图鉴，体积是它的五十多倍，不要改用。
+pub const GENSHIN_WEAPON_INDEX_URL: &str = "https://api-static.mihoyo.com/common/blackboard/ys_obc/v1/home/content/list?app_sn=ys_obc&channel_id=5";
+
 pub const REQUEST_TIMEOUT_SECS: u64 = 30;

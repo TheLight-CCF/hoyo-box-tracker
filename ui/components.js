@@ -2,28 +2,40 @@
 
 import { h } from "./dom.js";
 import { GAMES, activePieces, substatTier, upgradeCount } from "./games.js";
-import { getAvatar } from "./ipc.js";
+import { getAvatar, getItemIcon } from "./ipc.js";
 
-/** 已读取的头像地址。没有缓存的头像不记录，同步补齐后再次展示时会重新读取。 */
-const avatarUrls = new Map();
+const READERS = { avatar: getAvatar, item: getItemIcon };
+/** 已读取的图片地址。没有缓存的图片不记录，同步补齐后再次展示时会重新读取。 */
+const imageUrls = new Map();
 
-function avatarUrl(game, id) {
-  const key = `${game}/${id}`;
-  if (!avatarUrls.has(key)) {
-    const url = getAvatar(game, id)
+function imageUrl(kind, game, id) {
+  const key = `${kind}/${game}/${id}`;
+  if (!imageUrls.has(key)) {
+    const url = READERS[kind](game, id)
       .then((png) => png.byteLength > 0 && URL.createObjectURL(new Blob([png], { type: "image/png" })))
       .catch(() => null);
-    avatarUrls.set(key, url);
-    url.then((url) => url || avatarUrls.delete(key));
+    imageUrls.set(key, url);
+    url.then((url) => url || imageUrls.delete(key));
   }
-  return avatarUrls.get(key);
+  return imageUrls.get(key);
 }
 
-/** 角色头像，底色表示稀有度。本地没有图片时显示名字的首字。 */
-export function avatar(game, { id, name, rarity }, ...overlay) {
+/** 方形的图片，底色表示稀有度。本地没有图片时显示名字的首字。 */
+function picture(kind, game, { id, name, rarity }, overlay) {
+  const className = kind === "item" ? "avatar item" : "avatar";
   const face = h("span", {}, [...name][0]);
-  avatarUrl(game, id).then((url) => url && face.replaceWith(h("img", { src: url, alt: "" })));
-  return h("div", { class: "avatar", "data-rarity": rarity, "aria-hidden": "true" }, face, overlay);
+  imageUrl(kind, game, id).then((url) => url && face.replaceWith(h("img", { src: url, alt: "" })));
+  return h("div", { class: className, "data-rarity": rarity, "aria-hidden": "true" }, face, overlay);
+}
+
+/** 角色头像。 */
+export function avatar(game, character, ...overlay) {
+  return picture("avatar", game, character, overlay);
+}
+
+/** 武器 / 光锥的图标。 */
+export function itemIcon(game, item) {
+  return picture("item", game, item);
 }
 
 /** 元素 / 属性。`short` 只显示首字（如「量」），用于空间有限且需要对齐的列表。 */

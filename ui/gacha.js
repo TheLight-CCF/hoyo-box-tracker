@@ -3,7 +3,7 @@
 // 平时只读取本地数据，点击「同步抽卡」「读游戏缓存」或「补全历史」才会联网。三者共用冷却，与命令栏
 // 的角色同步各自独立。
 
-import { avatar } from "./components.js";
+import { avatar, itemIcon } from "./components.js";
 import { formatTime, h, icon, notice } from "./dom.js";
 import { GAMES, luckLevel } from "./games.js";
 import { getGachaSummary, syncGacha } from "./ipc.js";
@@ -198,9 +198,7 @@ function pullList(game, pool) {
       h(
         "li",
         { title: describePull(pull, pool) },
-        pull.character_id === null
-          ? tile([...pull.name][0], 5)
-          : avatar(game, { id: pull.character_id, name: pull.name, rarity: 5 }),
+        pullImage(game, pull),
         pityBar(pull.pity, limit, `${pull.pity}抽`, pull.name),
         pull.is_off_banner && h("strong", { class: "stamp" }, "歪"),
       ),
@@ -208,7 +206,14 @@ function pullList(game, pool) {
   );
 }
 
-/** 没有头像可用的武器、光锥等，以首字代替。 */
+/** 角色头像，或武器 / 光锥的图标。都没有时以首字代替。 */
+function pullImage(game, { name, character_id: characterId, weapon_id: weaponId }) {
+  if (characterId !== null) return avatar(game, { id: characterId, name, rarity: 5 });
+  if (weaponId !== null) return itemIcon(game, { id: weaponId, name, rarity: 5 });
+  return tile([...name][0], 5);
+}
+
+/** 只有文字的方格。 */
 function tile(text, rarity) {
   return h("div", { class: "avatar", "data-rarity": rarity, "aria-hidden": "true" }, text);
 }

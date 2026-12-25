@@ -6,18 +6,21 @@ pub(crate) mod ds;
 mod error;
 mod gacha;
 mod genshin;
+mod genshin_weapons;
 mod roles;
 mod starrail;
 mod starrail_gacha_act;
 
 use serde_json::Value;
 
+use crate::models::ItemIcon;
 pub use client::MysClient;
 pub(crate) use client::execute;
 pub use error::FetchError;
 pub(crate) use error::serialize_error;
 pub use gacha::{FetchedGacha, fetch_gacha_logs};
 pub use genshin::GenshinRaw;
+pub(crate) use genshin_weapons::fetch_genshin_weapon_index;
 pub use roles::{GENSHIN_BIZ, GameRole, STARRAIL_BIZ, game_biz};
 pub use starrail::StarRailRaw;
 pub use starrail_gacha_act::{FetchedFiveStars, fetch_starrail_five_star_summaries};
@@ -52,6 +55,16 @@ pub(crate) fn data_array<'a>(envelope: &'a Value, key: &str) -> Result<&'a [Valu
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .ok_or_else(|| FetchError::InvalidResponse(format!("缺少 data.{key} 数组")))
+}
+
+/// 提取一件物品的图标。图标只影响展示，缺少任何一项时返回 `None`，不影响其他内容。
+fn item_icon(item: &Value, id_key: &str, name_key: &str) -> Option<ItemIcon> {
+    let text = |key| Some(gacha::text(item, key)).filter(|text| !text.is_empty());
+    Some(ItemIcon {
+        item_id: text(id_key)?.parse().ok()?,
+        name: text(name_key)?.trim().to_owned(),
+        icon: text("icon")?,
+    })
 }
 
 /// 提取角色名；个别条目缺名时以占位符代替，不影响整体结果。

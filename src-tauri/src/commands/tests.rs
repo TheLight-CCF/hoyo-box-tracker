@@ -6,7 +6,8 @@ use hoyo_box_core::{
     fetcher::{FetchError, FetchedFiveStars, FetchedGacha},
     models::{
         AccountSnapshot, BuildDetail, Character, Equip, EquipSet, GachaCutoffs, GachaFiveStarEntry,
-        GachaPoolPity, GachaRecord, GachaSource, Game, GenshinBuild, Stat, Talent, WeaponInfo,
+        GachaPoolPity, GachaRecord, GachaSource, Game, GenshinBuild, ItemIcon, Stat, Talent,
+        WeaponInfo,
     },
     sync::{GachaFetch, SyncError},
 };
@@ -19,7 +20,7 @@ use tauri::{
 };
 
 use super::{
-    gacha,
+    gacha, icons,
     query::{export_file_name, write_ai_context_file},
     register,
     sync::sync,
@@ -112,6 +113,36 @@ impl TestApp {
         err["code"].as_str().unwrap().to_owned()
     }
 
+    /// 放入一个已下载的武器 / 光锥图标，内容是它的 ID。
+    fn put_item_icon(&self, game: Game, item_id: u32) {
+        let dir = self.root.join("data/avatars").join(game.as_str());
+        fs::create_dir_all(dir.join("items")).unwrap();
+        let path = dir.join(format!("items/{item_id}.png"));
+        fs::write(path, item_id.to_string()).unwrap();
+    }
+
+    fn register_icons(&self, game: Game, icons: &[(&str, u32)]) {
+        let icons: Vec<_> = icons
+            .iter()
+            .map(|(name, id)| ((*name).to_owned(), *id))
+            .collect();
+        self.state()
+            .with_db(|db| db.upsert_item_icons(game, &icons))
+            .unwrap();
+    }
+
+    /// 某个卡池中各五星的 `[名称, 角色 ID, 图标 ID]`，由旧到新。
+    fn pull_ids(&self, game: Game, pool_key: &str) -> Vec<Value> {
+        let overview = self.ok("get_gacha_summary", json!({ "game": game }));
+        let pools = overview["pools"].as_array().unwrap();
+        let pool = pools.iter().find(|pool| pool["pool_key"] == pool_key);
+        let pulls = pool.unwrap()["five_stars"].as_array().unwrap().iter();
+        pulls
+            .rev()
+            .map(|pull| json!([pull["name"], pull["character_id"], pull["weapon_id"]]))
+            .collect()
+    }
+
     /// 以给定的拉取结果走完一次同步。
     async fn sync(
         &self,
@@ -171,6 +202,7 @@ fn snapshot(uid: &str, fetched_at: i64, rank: u32) -> AccountSnapshot {
             id: 11_513,
             name: "静水流涌之辉".to_owned(),
             rarity: 5,
+            icon: String::new(),
             level: 90,
             refinement: 1,
         }),
@@ -295,6 +327,29 @@ fn cached_avatars_are_returned_as_raw_bytes() {
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join(format!("{FURINA}.png")), b"png").unwrap();
     assert_eq!(avatar(), b"png");
+}
+
+#[test]
+fn cached_item_icons_are_returned_as_raw_bytes() {
+    let app = TestApp::new();
+    let icon = |game: &str, item_id: u32| {
+        let args = json!({ "game": game, "item_id": item_id });
+        match app.invoke_raw("get_item_icon", args).unwrap() {
+            InvokeResponseBody::Raw(bytes) => bytes,
+            InvokeResponseBody::Json(json) => panic!("应当返回原始字节，实际为 {json}"),
+        }
+    };
+    assert!(icon("genshin", 11_513).is_empty(), "尚未下载时为空");
+    app.put_item_icon(Game::Genshin, 11_513);
+    assert_eq!(icon("genshin", 11_513), b"11513");
+    assert!(icon("starrail", 11_513).is_empty(), "两款游戏互不混淆");
+    let args = json!({ "game": "genshin", "char_id": 11_513 });
+    let InvokeResponseBody::Raw(avatar) = app.invoke_raw("get_avatar", args).unwrap() else {
+        panic!("应当返回原始字节");
+    };
+    assert!(avatar.is_empty(), "角色与物品互不混淆");
+    let args = json!({ "game": "zzz", "item_id": 1 });
+    assert_eq!(app.error_code("get_item_icon", args), "INVALID_GAME");
 }
 
 #[tokio::test]
@@ -577,11 +632,13 @@ async fn synced_gacha_records_are_summarized_with_local_avatars() {
         json!([
             {
                 "id": "3", "name": "芙宁娜", "item_type": "角色", "time": "2026-01-02 03:04:05",
-                "pity": 1, "is_off_banner": false, "is_guaranteed": true, "character_id": FURINA
+                "pity": 1, "is_off_banner": false, "is_guaranteed": true, "character_id": FURINA,
+                "weapon_id": null
             },
             {
                 "id": "2", "name": "刻晴", "item_type": "角色", "time": "2026-01-02 03:04:05",
-                "pity": 2, "is_off_banner": true, "is_guaranteed": false, "character_id": null
+                "pity": 2, "is_off_banner": true, "is_guaranteed": false, "character_id": null,
+                "weapon_id": null
             }
         ])
     );
@@ -829,6 +886,7 @@ fn five_stars(pity: u32, entries: &[GachaFiveStarEntry]) -> FetchedFiveStars {
             })
             .to_vec(),
         entries: entries.to_vec(),
+        items: Vec::new(),
     }
 }
 
@@ -840,6 +898,7 @@ fn save_five_stars(app: &TestApp, synced_at: i64, fetched: &FetchedFiveStars) {
                 uid,
                 pities,
                 entries,
+                ..
             } = fetched;
             db.upsert_five_stars(Game::StarRail, uid, synced_at, pities, entries)
         })
@@ -890,11 +949,13 @@ async fn starrail_five_star_summary_is_rendered_like_ordinary_records() {
             "five_stars": [
                 {
                     "id": "1000", "name": "流萤", "item_type": "角色", "time": "", "pity": 70,
-                    "is_off_banner": false, "is_guaranteed": true, "character_id": FURINA
+                    "is_off_banner": false, "is_guaranteed": true, "character_id": FURINA,
+                    "weapon_id": null
                 },
                 {
                     "id": "999", "name": "布洛妮娅", "item_type": "角色", "time": "", "pity": 80,
-                    "is_off_banner": true, "is_guaranteed": false, "character_id": null
+                    "is_off_banner": true, "is_guaranteed": false, "character_id": null,
+                    "weapon_id": null
                 }
             ]
         })
@@ -1087,6 +1148,158 @@ async fn five_star_summary_stays_available_after_logout() {
             assert!(!output.contains(secret), "{output}");
         }
     }
+}
+
+/// 原神的五星，每项是 `(名称, 类型)`，由旧到新。
+fn save_genshin_five_stars(app: &TestApp, items: &[(&str, &str)]) {
+    let records: Vec<_> = (1..)
+        .zip(items)
+        .map(|(id, (name, item_type))| GachaRecord {
+            item_type: (*item_type).to_owned(),
+            ..gacha_records(&[(id, name, "5")]).remove(0)
+        })
+        .collect();
+    app.state()
+        .with_db(|db| db.upsert_gacha_records(Game::Genshin, UID, 1, &records))
+        .unwrap();
+}
+
+#[test]
+fn weapons_in_the_gacha_history_find_their_icons_by_name() {
+    const GAME: Game = Game::Genshin;
+    let app = TestApp::new();
+    // 芙宁娜装备着静水流涌之辉（11513）。
+    app.state()
+        .with_db(|db| db.record(snapshot(UID, 1000, 2)))
+        .unwrap();
+    app.register_icons(GAME, &[("天空之翼", 2109), ("芙宁娜", 1)]);
+    save_genshin_five_stars(
+        &app,
+        &[
+            ("芙宁娜", "角色"),
+            ("静水流涌之辉", "武器"),
+            ("天空之翼", "武器"),
+            ("风鹰剑", "武器"),
+        ],
+    );
+    let expected = |equipped: u32| {
+        [
+            json!(["芙宁娜", FURINA, null]),
+            json!(["静水流涌之辉", null, equipped]),
+            json!(["天空之翼", null, 2109]),
+            json!(["风鹰剑", null, null]),
+        ]
+    };
+    assert_eq!(app.pull_ids(GAME, "301"), expected(11_513));
+
+    // 装备着的武器还没有图片时，使用已登记的图标；下载之后以它为准。
+    app.register_icons(GAME, &[("静水流涌之辉", 2200)]);
+    app.put_item_icon(GAME, 2200);
+    assert_eq!(app.pull_ids(GAME, "301"), expected(2200));
+    app.put_item_icon(GAME, 11_513);
+    assert_eq!(app.pull_ids(GAME, "301"), expected(11_513));
+
+    // 只有本地确实没有图片的五星武器才需要查找图鉴。
+    let missing = icons::missing_genshin_weapons(app.state()).unwrap();
+    assert!(missing.iter().eq(["天空之翼", "风鹰剑"]), "{missing:?}");
+}
+
+/// 图标登记之后，武器即使不再装备也能找到。图片都已在本地，因此不会联网。
+#[tokio::test]
+async fn weapon_icons_survive_being_unequipped() {
+    const GAME: Game = Game::Genshin;
+    let app = TestApp::new();
+    let equipped = snapshot(UID, 1000, 2);
+    app.state()
+        .with_db(|db| db.record(equipped.clone()))
+        .unwrap();
+    save_genshin_five_stars(&app, &[("静水流涌之辉", "武器")]);
+
+    // 图片下载失败时不登记。
+    let registered = || app.state().with_db(|db| db.item_icon_ids(GAME)).unwrap();
+    icons::cache_box_icons(app.state(), GAME).await;
+    assert!(registered().is_empty());
+
+    app.put_item_icon(GAME, 11_513);
+    icons::cache_gacha_icons(app.state(), GAME, Vec::new()).await;
+    assert_eq!(registered()["静水流涌之辉"], 11_513);
+
+    let mut unequipped = equipped;
+    unequipped.fetched_at = 2000;
+    for character in unequipped.characters.values_mut() {
+        character.weapon_info = None;
+        character.build_hash = "unequipped".to_owned();
+    }
+    app.state().with_db(|db| db.record(unequipped)).unwrap();
+    assert_eq!(
+        app.pull_ids(GAME, "301"),
+        [json!(["静水流涌之辉", null, 11_513])]
+    );
+}
+
+/// 星铁的图标随五星一起返回：保存光锥与还不在快照中的角色，已有头像的角色不重复保存。
+#[tokio::test]
+async fn starrail_icons_returned_with_the_five_stars_are_cached() {
+    const GAME: Game = Game::StarRail;
+    let app = TestApp::new();
+    let mut roster = snapshot(UID, 1000, 2);
+    roster.game = GAME;
+    for character in roster.characters.values_mut() {
+        character.name = "流萤".to_owned();
+        character.weapon_info = None;
+    }
+    app.state().with_db(|db| db.record(roster)).unwrap();
+
+    let entries = [
+        five_star(1, "11", "流萤", 70, true),
+        five_star(2, "11", "黄泉", 70, true),
+        five_star(3, "12", "梦应归于何处", 60, true),
+        five_star(4, "12", "如泥酣眠", 60, false),
+    ];
+    let item = |item_id, name: &str| ItemIcon {
+        item_id,
+        name: name.to_owned(),
+        // 图片都已在本地；即使程序有误，也不会联网。
+        icon: "http://127.0.0.1:1/icon.png".to_owned(),
+    };
+    let fetched = FetchedFiveStars {
+        items: vec![
+            item(1310, "流萤"),
+            item(1308, "黄泉"),
+            item(23_025, "梦应归于何处"),
+        ],
+        ..five_stars(3, &entries)
+    };
+    let items = fetched.items.clone();
+    for item in &items {
+        app.put_item_icon(GAME, item.item_id);
+    }
+    let report = gacha::sync(app.state(), GAME, false, |_| async move {
+        Ok(GachaFetch::FiveStars(fetched))
+    })
+    .await
+    .unwrap();
+    let report = json!(report);
+    assert_eq!(report["added"], 4);
+    assert!(
+        !report.to_string().contains("icon"),
+        "不返回给前端：{report}"
+    );
+
+    icons::cache_gacha_icons(app.state(), GAME, items).await;
+    let registered = app.state().with_db(|db| db.item_icon_ids(GAME)).unwrap();
+    assert_eq!(registered.len(), 2, "{registered:?}");
+    assert_eq!(
+        app.pull_ids(GAME, "11"),
+        [json!(["流萤", FURINA, null]), json!(["黄泉", null, 1308])]
+    );
+    assert_eq!(
+        app.pull_ids(GAME, "12"),
+        [
+            json!(["梦应归于何处", null, 23_025]),
+            json!(["如泥酣眠", null, null])
+        ]
+    );
 }
 
 /// `all` 中各游戏的失败记录在各自的结果里，不会使整条命令失败。

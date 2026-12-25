@@ -1,13 +1,14 @@
 //! SQLite 持久化：`snapshots` 存完整快照，`diff_events` 存变更事件，`gacha_records` 存逐条的抽卡
-//! 记录，`gacha_five_star_records` 存米游社统计的五星。
+//! 记录，`gacha_five_star_records` 存米游社统计的五星，`item_icons` 登记本地有图标的物品。
 //!
-//! 写入口只有三个：[`Database::record`] 先与最新快照对比，没有变化就不新增记录；
-//! [`Database::upsert_gacha_records`] 与 [`Database::upsert_five_stars`] 忽略已有的抽卡记录。
+//! 写入口只有四个：[`Database::record`] 先与最新快照对比，没有变化就不新增记录；
+//! [`Database::upsert_gacha_records`] 与 [`Database::upsert_five_stars`] 忽略已有的抽卡记录；
+//! [`Database::upsert_item_icons`] 以最新的登记为准。
 //!
 //! 两种抽卡数据各自保存、互不影响：来源与起止时间都不同，合并后抽数会重复计算。展示时只取最近
 //! 同步的一种，见 [`Database::latest_gacha_data`]。
 
-use std::{fs, io, path::Path};
+use std::{collections::HashMap, fs, io, path::Path};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Serialize, Serializer};
@@ -89,6 +90,13 @@ CREATE TABLE IF NOT EXISTS gacha_five_star_meta (
     current_pity INTEGER NOT NULL, -- 已垫的抽数
     synced_at    INTEGER NOT NULL, -- 最近一次同步五星统计的时间（毫秒时间戳）
     PRIMARY KEY (game, uid, pool_key)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS item_icons (
+    game    TEXT    NOT NULL,
+    name    TEXT    NOT NULL, -- 抽卡记录只有名称可以用来查找图标
+    item_id INTEGER NOT NULL, -- 图标文件的编号，见 AvatarCache
+    PRIMARY KEY (game, name)
 ) WITHOUT ROWID;
 ";
 
@@ -452,6 +460,42 @@ impl Database {
             })
         })?;
         Ok(records.collect::<Result<_, _>>()?)
+    }
+
+    /// 登记本地有图标的物品，`items` 是名称与图标文件的编号。已登记过的名称改用新的编号。
+    ///
+    /// 登记之后一直有效：武器或光锥即使不再装备，抽卡历史中仍然能找到它的图标。
+    pub fn upsert_item_icons(
+        &mut self,
+        game: Game,
+        items: &[(String, u32)],
+    ) -> Result<(), DbError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        {
+            let mut statement = tx.prepare(
+                "INSERT INTO item_icons (game, name, item_id) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (game, name) DO UPDATE SET item_id = excluded.item_id",
+            )?;
+            for (name, item_id) in items {
+                statement.execute(params![game.as_str(), name, item_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 某款游戏已登记的图标：名称 → 图标文件的编号。
+    pub fn item_icon_ids(&self, game: Game) -> Result<HashMap<String, u32>, DbError> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT name, item_id FROM item_icons WHERE game = ?1")?;
+        let ids = statement.query_map([game.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(ids.collect::<Result<_, _>>()?)
     }
 
     /// 某款游戏各账号、各卡池最新一条逐条记录的流水号，用于增量拉取。
@@ -961,7 +1005,8 @@ mod tests {
         db.conn
             .execute_batch(
                 "DROP TABLE gacha_records; DROP TABLE gacha_sync_meta;
-                 DROP TABLE gacha_five_star_records; DROP TABLE gacha_five_star_meta;",
+                 DROP TABLE gacha_five_star_records; DROP TABLE gacha_five_star_meta;
+                 DROP TABLE item_icons;",
             )
             .unwrap();
         drop(db);
@@ -974,9 +1019,35 @@ mod tests {
         let entries = [five_star("1", "11", 70)];
         let added = db.upsert_five_stars(Game::StarRail, UID, 1, &[pity("11", 3)], &entries);
         assert_eq!(added.unwrap(), 1);
+        let icons = [("天空之翼".to_owned(), 15_501)];
+        db.upsert_item_icons(Game::Genshin, &icons).unwrap();
         assert_eq!(
             db.latest_snapshot(Game::StarRail, UID).unwrap(),
             Some(snapshot)
+        );
+    }
+
+    #[test]
+    fn item_icons_are_kept_per_game_and_updated_by_name() {
+        let mut db = memory();
+        let item = |name: &str, id| (name.to_owned(), id);
+        assert!(db.item_icon_ids(Game::Genshin).unwrap().is_empty());
+        db.upsert_item_icons(Game::Genshin, &[]).unwrap();
+
+        let first = [item("天空之翼", 2109), item("风鹰剑", 11_501)];
+        db.upsert_item_icons(Game::Genshin, &first).unwrap();
+        db.upsert_item_icons(Game::StarRail, &[item("天空之翼", 1)])
+            .unwrap();
+        // 先后来自图鉴与角色列表的同一件武器，编号不同；没有提到的保持不变。
+        let second = [item("天空之翼", 15_501), item("天空之翼", 15_501)];
+        db.upsert_item_icons(Game::Genshin, &second).unwrap();
+        assert_eq!(
+            db.item_icon_ids(Game::Genshin).unwrap(),
+            HashMap::from([item("天空之翼", 15_501), item("风鹰剑", 11_501)])
+        );
+        assert_eq!(
+            db.item_icon_ids(Game::StarRail).unwrap(),
+            HashMap::from([item("天空之翼", 1)])
         );
     }
 

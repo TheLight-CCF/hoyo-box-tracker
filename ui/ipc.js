@@ -23,6 +23,8 @@ export const getBox = (game) => invoke("get_box", { game });
 export const getCharacterDetail = (game, id) =>
   invoke("get_character_detail", { game, char_id: id });
 export const getAvatar = (game, id) => invoke("get_avatar", { game, char_id: id });
+/** 武器 / 光锥的图标，`id` 是抽卡统计中的 `weapon_id`。 */
+export const getItemIcon = (game, id) => invoke("get_item_icon", { game, item_id: id });
 export const getEvents = (game, limit) => invoke("get_events", { game, limit });
 export const getGachaSummary = (game) => invoke("get_gacha_summary", { game });
 export const exportAiContext = (game) => invoke("export_ai_context", { game });

@@ -158,6 +158,8 @@ pub struct FiveStarPull {
     pub is_guaranteed: bool,
     /// 本地快照中同名角色的 ID，用于显示头像；武器、光锥与未知角色为 `None`。
     pub character_id: Option<u32>,
+    /// 不是本地快照中的角色时，同名物品图标的 ID；没有图标时为 `None`。通常是武器或光锥。
+    pub weapon_id: Option<u32>,
 }
 
 /// 一个卡池的统计。

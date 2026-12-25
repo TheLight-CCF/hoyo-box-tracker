@@ -1,9 +1,10 @@
-//! 角色头像的本地缓存。
+//! 角色头像与武器 / 光锥图标的本地缓存。
 //!
-//! 头像是米游社 CDN 上的公开图片，请求不带 Cookie 与设备标识。只应在用户手动同步成功之后调用
-//! [`AvatarCache::download_missing`]；界面平时只读取本地文件，不会联网。
+//! 图片来自米游社 CDN，请求不带 Cookie 与设备标识。只应在用户手动同步成功之后下载；界面平时只读取
+//! 本地文件，不会联网。
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
     time::Duration,
@@ -13,8 +14,8 @@ use futures_util::{TryStreamExt, stream};
 use reqwest::Client;
 
 use crate::{
-    fetcher::FetchError,
-    models::{AccountSnapshot, Game},
+    fetcher::{FetchError, constants::GENSHIN_WEAPON_INDEX_URL, fetch_genshin_weapon_index},
+    models::{AccountSnapshot, Game, ItemIcon},
 };
 
 /// 相对于 [`crate::paths::app_root`] 的默认缓存位置。
@@ -25,9 +26,15 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CONCURRENT_DOWNLOADS: usize = 8;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
+/// 头像保存为 `<游戏>/<角色 ID>.png`，武器 / 光锥的图标保存为 `<游戏>/items/<物品 ID>.png`。
+///
+/// 来自《原神》武器图鉴的图标以词条编号保存：它是 3、4 或 6 位，武器 ID 则固定为 5 位，不会重复。
+/// 图鉴的图标带有背景，因此不占用武器 ID，等装备着的武器同步之后就会换成没有背景的图标。
 pub struct AvatarCache {
     http: Client,
     dir: PathBuf,
+    /// 《原神》武器图鉴的地址，仅在单元测试中替换为本地服务。
+    weapon_index_url: String,
 }
 
 impl AvatarCache {
@@ -39,33 +46,108 @@ impl AvatarCache {
         Ok(Self {
             http,
             dir: dir.into(),
+            weapon_index_url: GENSHIN_WEAPON_INDEX_URL.to_owned(),
         })
     }
 
     /// 已缓存的头像（PNG）；尚未下载时返回 `None`。
     pub fn read(&self, game: Game, character_id: u32) -> Option<Vec<u8>> {
-        match fs::read(self.path(game, character_id)) {
-            Ok(bytes) => Some(bytes),
-            Err(err) => {
-                if err.kind() != io::ErrorKind::NotFound {
-                    tracing::warn!(%err, character_id, "读取头像失败");
-                }
-                None
-            }
-        }
+        read_image(&self.path(game, character_id), character_id)
     }
 
-    /// 下载快照中尚未缓存的头像。
+    /// 已缓存的武器 / 光锥图标（PNG）；尚未下载时返回 `None`。
+    pub fn read_item(&self, game: Game, item_id: u32) -> Option<Vec<u8>> {
+        read_image(&self.item_path(game, item_id), item_id)
+    }
+
+    pub fn has_item(&self, game: Game, item_id: u32) -> bool {
+        self.item_path(game, item_id).exists()
+    }
+
+    /// 下载快照中尚未缓存的头像，以及装备着的武器 / 光锥的图标。返回有图标的武器 / 光锥的名称与
+    /// ID，供 [`Database::upsert_item_icons`](crate::db::Database::upsert_item_icons) 登记。
     ///
-    /// 头像只影响展示，因此不返回错误：个别图片有问题时跳过，网络不通时直接结束，缺少的等到
+    /// 图片只影响展示，因此不返回错误：个别图片有问题时跳过，网络不通时直接结束，缺少的等到
     /// 下次同步再补。
-    pub async fn download_missing(&self, snapshot: &AccountSnapshot) {
-        let missing = snapshot
+    pub async fn download_missing(&self, snapshot: &AccountSnapshot) -> Vec<(String, u32)> {
+        let game = snapshot.game;
+        let avatars = snapshot
             .characters
             .values()
-            .map(|character| (self.path(snapshot.game, character.id), &character.icon))
-            .filter(|(path, url)| !url.is_empty() && !path.exists());
-        let result = stream::iter(missing.map(Ok))
+            .map(|character| (self.path(game, character.id), character.icon.as_str()));
+        let weapons = snapshot
+            .weapons()
+            .map(|weapon| (self.item_path(game, weapon.id), weapon.icon.as_str()));
+        self.download_all(avatars.chain(weapons)).await;
+        let weapons = snapshot.weapons();
+        self.available(
+            game,
+            weapons.map(|weapon| (weapon.name.as_str(), weapon.id)),
+        )
+    }
+
+    /// 下载尚未缓存的图标，`items` 是物品 ID 与图片地址。与头像一样不返回错误。
+    pub async fn download_missing_items(&self, game: Game, items: &[(u32, String)]) {
+        let images = items
+            .iter()
+            .map(|(item_id, url)| (self.item_path(game, *item_id), url.as_str()));
+        self.download_all(images).await;
+    }
+
+    /// 下载尚未缓存的图标，返回其中有图标的名称与 ID，供登记。
+    pub async fn cache_items(&self, game: Game, items: &[ItemIcon]) -> Vec<(String, u32)> {
+        let images: Vec<_> = items
+            .iter()
+            .map(|item| (item.item_id, item.icon.clone()))
+            .collect();
+        self.download_missing_items(game, &images).await;
+        let items = items.iter().map(|item| (item.name.as_str(), item.item_id));
+        self.available(game, items)
+    }
+
+    /// 从公开的武器图鉴补齐《原神》武器的图标，返回其中有图标的名称与 ID，供登记。
+    ///
+    /// `missing` 是缺少图标的武器的名称，为空时不会发出任何请求。
+    pub async fn cache_genshin_weapons(&self, missing: &BTreeSet<String>) -> Vec<(String, u32)> {
+        if missing.is_empty() {
+            return Vec::new();
+        }
+        let mut index = match fetch_genshin_weapon_index(&self.http, &self.weapon_index_url).await {
+            Ok(index) => index,
+            Err(err) => {
+                let code = err.code();
+                tracing::warn!(code, "读取武器图鉴失败，缺少的图标留待下次同步：{err}");
+                return Vec::new();
+            }
+        };
+        index.retain(|weapon| missing.contains(&weapon.name));
+        let cached = self.cache_items(Game::Genshin, &index).await;
+        if cached.len() < missing.len() {
+            let missing = missing.len() - cached.len();
+            tracing::warn!(missing, "部分武器仍然没有图标");
+        }
+        cached
+    }
+
+    /// 只保留已经有图片的物品：没有图片却登记的话，可能会取代仍然可用的旧图标。
+    fn available<'a>(
+        &self,
+        game: Game,
+        items: impl Iterator<Item = (&'a str, u32)>,
+    ) -> Vec<(String, u32)> {
+        items
+            .filter(|&(name, item_id)| !name.is_empty() && self.has_item(game, item_id))
+            .map(|(name, item_id)| (name.to_owned(), item_id))
+            .collect()
+    }
+
+    /// 下载尚未缓存的图片，各项是保存位置与图片地址。
+    async fn download_all<'a>(&self, images: impl Iterator<Item = (PathBuf, &'a str)>) {
+        // 多人装备同一种武器时只下载一次。
+        let missing: BTreeMap<_, _> = images
+            .filter(|(path, url)| !url.is_empty() && !path.exists())
+            .collect();
+        let result = stream::iter(missing.into_iter().map(Ok))
             .try_for_each_concurrent(CONCURRENT_DOWNLOADS, |(path, url)| async move {
                 let saved = match self.download(url).await {
                     Ok(bytes) if bytes.starts_with(PNG_SIGNATURE) => {
@@ -77,18 +159,19 @@ impl AvatarCache {
                     Err(err) => Err(err.to_string()),
                 };
                 if let Err(reason) = saved {
-                    tracing::warn!(%url, reason, "跳过一张头像");
+                    tracing::warn!(%url, reason, "跳过一张图片");
                 }
                 Ok(())
             })
             .await;
         if let Err(err) = result {
-            tracing::warn!(%err, "网络不通，剩余的头像留待下次同步");
+            tracing::warn!(%err, "网络不通，剩余的图片留待下次同步");
         }
     }
 
     async fn download(&self, url: &str) -> Result<Vec<u8>, reqwest::Error> {
-        let response = self.http.get(url).send().await?.error_for_status()?;
+        let request = self.http.get(as_png(url));
+        let response = request.send().await?.error_for_status()?;
         Ok(response.bytes().await?.into())
     }
 
@@ -97,6 +180,33 @@ impl AvatarCache {
             .join(game.as_str())
             .join(format!("{character_id}.png"))
     }
+
+    fn item_path(&self, game: Game, item_id: u32) -> PathBuf {
+        self.dir
+            .join(game.as_str())
+            .join("items")
+            .join(format!("{item_id}.png"))
+    }
+}
+
+/// 个别图标的原图是 JPEG，由米游社 CDN 转换成 PNG。
+fn as_png(url: &str) -> String {
+    if url.contains('?') || url.to_ascii_lowercase().ends_with(".png") {
+        return url.to_owned();
+    }
+    format!("{url}?x-oss-process=image/format,png")
+}
+
+fn read_image(path: &Path, id: u32) -> Option<Vec<u8>> {
+    match fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(err) => {
+            if err.kind() != io::ErrorKind::NotFound {
+                tracing::warn!(%err, id, "读取图片失败");
+            }
+            None
+        }
+    }
 }
 
 /// 先写入临时文件再改名，中断时不会留下损坏的图片。
@@ -104,9 +214,14 @@ fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    let temp = path.with_extension("tmp");
-    fs::write(&temp, bytes)?;
-    fs::rename(&temp, path)
+    // 角色与抽卡记录可能同时同步，并下载同一张图片，因此各自使用不同的临时文件。
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
+    let result = fs::write(&temp, bytes).and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        // 清理失败不掩盖原始错误。
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -118,7 +233,7 @@ mod tests {
         thread,
     };
 
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::engine::{convert_starrail, samples};
@@ -128,16 +243,35 @@ mod tests {
 
     impl TempCache {
         fn new() -> Self {
+            Self::with_index("http://127.0.0.1:1/index")
+        }
+
+        fn with_index(url: &str) -> Self {
             Self(AvatarCache {
                 // 直连本地服务，不受系统代理影响。
-                http: Client::builder().no_proxy().build().unwrap(),
+                http: Client::builder()
+                    .user_agent(USER_AGENT)
+                    .no_proxy()
+                    .build()
+                    .unwrap(),
                 dir: std::env::temp_dir().join(format!("hoyo-box-{}", uuid::Uuid::new_v4())),
+                weapon_index_url: url.to_owned(),
             })
         }
 
         fn cached(&self) -> Vec<u32> {
             (1..=9)
                 .filter(|&id| self.0.read(Game::StarRail, id).is_some())
+                .collect()
+        }
+
+        fn cached_items(&self, game: Game) -> Vec<u32> {
+            (1..=9)
+                .filter(|&id| {
+                    let image = self.0.read_item(game, id);
+                    assert_eq!(image.is_some(), self.0.has_item(game, id));
+                    image.is_some_and(|image| image.ends_with(b"image"))
+                })
                 .collect()
         }
     }
@@ -148,27 +282,34 @@ mod tests {
         }
     }
 
-    /// 本地假图片服务，依次交出收到的请求路径。
-    fn image_server() -> (String, Receiver<String>) {
+    /// 本地假图片服务，依次交出收到的请求路径。`/index` 返回武器图鉴，其中的 `icon` 会补上地址。
+    fn image_server(index: Value) -> (String, Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
+        let index = index.to_string().replace("ORIGIN", &origin);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = BufReader::new(stream.unwrap());
                 let mut request = String::new();
                 stream.read_line(&mut request).unwrap();
-                let mut header = request.clone();
-                while !header.trim().is_empty() {
-                    header.clear();
+                let mut headers = Vec::new();
+                loop {
+                    let mut header = String::new();
                     stream.read_line(&mut header).unwrap();
-                    let name = header.to_ascii_lowercase();
-                    assert!(!name.starts_with("cookie"), "不应携带凭证");
+                    let Some((name, _)) = header.split_once(':') else {
+                        break;
+                    };
+                    headers.push(name.to_ascii_lowercase());
                 }
+                headers.sort_unstable();
+                // 除了这些，任何凭证与设备标识都不应出现。
+                assert_eq!(headers, ["accept", "accept-encoding", "host", "user-agent"]);
                 let path = request.split(' ').nth(1).unwrap().to_owned();
                 let (status, body): (_, &[u8]) = match path.as_str() {
                     "/missing.png" => ("404 Not Found", b""),
                     "/page.png" => ("200 OK", b"<html></html>"),
+                    "/index" => ("200 OK", index.as_bytes()),
                     _ => ("200 OK", b"\x89PNG\r\n\x1a\nimage"),
                 };
                 sender.send(path).unwrap();
@@ -185,6 +326,13 @@ mod tests {
         (origin, receiver)
     }
 
+    /// 到目前为止收到的请求，按路径排序。
+    fn requested(requests: &Receiver<String>) -> Vec<String> {
+        let mut paths: Vec<_> = requests.try_iter().collect();
+        paths.sort_unstable();
+        paths
+    }
+
     /// 由 `(角色 ID, 头像地址)` 生成快照。
     fn snapshot(icons: &[(u32, String)]) -> AccountSnapshot {
         let entries = icons.iter().map(|(id, icon)| {
@@ -196,15 +344,27 @@ mod tests {
         convert_starrail(&samples::starrail_raw(entries.collect()), samples::UID, 0).unwrap()
     }
 
+    /// 由 `(光锥 ID, 图标地址)` 生成快照，每件由一名没有头像的角色装备。
+    fn equipped(weapons: &[(u32, String)]) -> AccountSnapshot {
+        let icons = (1..).zip(weapons).map(|(id, _)| (id, String::new()));
+        let mut snapshot = snapshot(&icons.collect::<Vec<_>>());
+        for (character, (id, icon)) in snapshot.characters.values_mut().zip(weapons) {
+            let weapon = character.weapon_info.as_mut().unwrap();
+            weapon.id = *id;
+            weapon.name = format!("光锥{id}");
+            weapon.icon.clone_from(icon);
+        }
+        snapshot
+    }
+
+    fn named(ids: &[u32]) -> Vec<(String, u32)> {
+        ids.iter().map(|id| (format!("光锥{id}"), *id)).collect()
+    }
+
     #[tokio::test]
     async fn only_missing_avatars_are_downloaded_and_bad_ones_are_skipped() {
         let cache = TempCache::new();
-        let (origin, requests) = image_server();
-        let requested = || {
-            let mut paths: Vec<_> = requests.try_iter().collect();
-            paths.sort_unstable();
-            paths
-        };
+        let (origin, requests) = image_server(Value::Null);
         let mut icons = vec![
             (1, format!("{origin}/1.png")),
             (2, format!("{origin}/page.png")),
@@ -213,18 +373,82 @@ mod tests {
             (5, String::new()),
         ];
         cache.0.download_missing(&snapshot(&icons)).await;
-        assert_eq!(requested(), ["/1.png", "/missing.png", "/page.png"]);
+        assert_eq!(
+            requested(&requests),
+            ["/1.png", "/missing.png", "/page.png"]
+        );
         assert_eq!(cache.cached(), [1]);
         let image = cache.0.read(Game::StarRail, 1).unwrap();
         assert!(image.ends_with(b"image"));
         assert_eq!(cache.0.read(Game::Genshin, 1), None, "两款游戏互不混淆");
+        assert!(!cache.0.has_item(Game::StarRail, 1), "角色与物品互不混淆");
 
         // 已缓存的不再请求，新角色照常补齐。
         icons.truncate(1);
         icons.push((6, format!("{origin}/6.png")));
         cache.0.download_missing(&snapshot(&icons)).await;
-        assert_eq!(requested(), ["/6.png"]);
+        assert_eq!(requested(&requests), ["/6.png"]);
         assert_eq!(cache.cached(), [1, 6]);
+    }
+
+    #[tokio::test]
+    async fn equipped_weapons_are_downloaded_once_and_reported_when_available() {
+        let cache = TempCache::new();
+        let (origin, requests) = image_server(Value::Null);
+        // 旧快照没有图标地址；两人装备同一件；个别图片有问题。
+        let mut weapons = vec![
+            (1, format!("{origin}/1.png")),
+            (1, format!("{origin}/1.png")),
+            (2, String::new()),
+            (3, format!("{origin}/missing.png")),
+        ];
+        let available = cache.0.download_missing(&equipped(&weapons)).await;
+        assert_eq!(available, named(&[1, 1]), "没有图片的不能登记");
+        assert_eq!(requested(&requests), ["/1.png", "/missing.png"]);
+        assert_eq!(cache.cached_items(Game::StarRail), [1]);
+        assert!(cache.cached_items(Game::Genshin).is_empty());
+        assert!(cache.cached().is_empty(), "不会当作角色头像");
+
+        weapons.truncate(1);
+        let available = cache.0.download_missing(&equipped(&weapons)).await;
+        assert_eq!(available, named(&[1]), "已缓存的同样可以登记");
+        assert!(requested(&requests).is_empty());
+    }
+
+    #[tokio::test]
+    async fn icons_that_are_not_png_are_converted_by_the_cdn() {
+        let cache = TempCache::new();
+        let (origin, requests) = image_server(Value::Null);
+        let items = [
+            (1, format!("{origin}/a.jpg")),
+            (2, format!("{origin}/b.PNG")),
+            (3, format!("{origin}/c.webp?size=1")),
+        ];
+        cache.0.download_missing_items(Game::Genshin, &items).await;
+        assert_eq!(
+            requested(&requests),
+            [
+                "/a.jpg?x-oss-process=image/format,png",
+                "/b.PNG",
+                "/c.webp?size=1"
+            ]
+        );
+        assert_eq!(cache.cached_items(Game::Genshin), [1, 2, 3]);
+    }
+
+    /// 角色与抽卡记录的冷却互相独立，两次同步可能同时下载同一张图片。
+    #[tokio::test]
+    async fn simultaneous_downloads_of_the_same_icon_do_not_conflict() {
+        let cache = TempCache::new();
+        let (origin, _requests) = image_server(Value::Null);
+        let items: Vec<_> = (1..=9)
+            .map(|id| (id, format!("{origin}/{id}.png")))
+            .collect();
+        let download = || cache.0.download_missing_items(Game::Genshin, &items);
+        tokio::join!(download(), download(), download());
+        assert_eq!(cache.cached_items(Game::Genshin).len(), 9);
+        let dir = cache.0.dir.join("genshin/items");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 9, "不应残留临时文件");
     }
 
     #[tokio::test]
@@ -233,7 +457,86 @@ mod tests {
         let icons: Vec<_> = (1..=9)
             .map(|id| (id, format!("http://127.0.0.1:1/{id}.png")))
             .collect();
-        cache.0.download_missing(&snapshot(&icons)).await;
-        assert_eq!(cache.cached(), [] as [u32; 0]);
+        let mut snapshot = equipped(&icons);
+        for (character, (_, icon)) in snapshot.characters.values_mut().zip(&icons) {
+            character.icon.clone_from(icon);
+        }
+        assert!(cache.0.download_missing(&snapshot).await.is_empty());
+        assert!(cache.cached().is_empty());
+        assert!(cache.cached_items(Game::StarRail).is_empty());
+    }
+
+    fn weapon_index() -> Value {
+        let entry = |id: u32, name: &str, icon: &str| {
+            let icon = format!("ORIGIN{icon}");
+            json!({ "content_id": id, "title": name, "icon": icon })
+        };
+        json!({
+            "retcode": 0, "message": "OK",
+            "data": { "list": [{ "id": 5, "name": "武器", "list": [
+                entry(4, "天空之翼", "/4.png"),
+                entry(5, "风鹰剑", "/5.png"),
+                entry(6, "苍耀", "/6.jpg"),
+                entry(7, "西风剑", "/7.png"),
+                entry(8, "图片有问题", "/page.png"),
+            ] }] }
+        })
+    }
+
+    fn missing(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    #[tokio::test]
+    async fn missing_genshin_weapons_are_found_in_the_public_index() {
+        let (origin, requests) = image_server(weapon_index());
+        let cache = TempCache::with_index(&format!("{origin}/index"));
+        assert!(
+            cache
+                .0
+                .cache_genshin_weapons(&missing(&[]))
+                .await
+                .is_empty()
+        );
+        assert!(requested(&requests).is_empty(), "没有缺少时不发出请求");
+
+        let weapons = missing(&["天空之翼", "苍耀", "图片有问题", "图鉴中没有"]);
+        let cached = cache.0.cache_genshin_weapons(&weapons).await;
+        assert_eq!(cached, [("天空之翼".to_owned(), 4), ("苍耀".to_owned(), 6)]);
+        assert_eq!(cache.cached_items(Game::Genshin), [4, 6]);
+        assert_eq!(
+            requested(&requests),
+            [
+                "/4.png",
+                "/6.jpg?x-oss-process=image/format,png",
+                "/index",
+                "/page.png"
+            ],
+            "只下载缺少的武器"
+        );
+    }
+
+    #[tokio::test]
+    async fn unusable_weapon_index_is_not_an_error() {
+        let weapons = missing(&["天空之翼"]);
+        let unreachable = TempCache::new();
+        assert!(
+            unreachable
+                .0
+                .cache_genshin_weapons(&weapons)
+                .await
+                .is_empty()
+        );
+        for index in [
+            json!({ "retcode": -1, "message": "m", "data": null }),
+            json!({ "retcode": 0, "data": { "list": [] } }),
+            json!({ "retcode": 0, "data": { "renamed": [] } }),
+            json!("不是对象"),
+        ] {
+            let (origin, requests) = image_server(index);
+            let cache = TempCache::with_index(&format!("{origin}/index"));
+            assert!(cache.0.cache_genshin_weapons(&weapons).await.is_empty());
+            assert_eq!(requested(&requests), ["/index"], "失败后不重试");
+        }
     }
 }

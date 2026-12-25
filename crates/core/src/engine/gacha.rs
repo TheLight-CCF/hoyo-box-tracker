@@ -1,6 +1,6 @@
 //! 抽卡统计：保底、大小保底与「歪」的判定。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::models::{
     FiveStarPull, GachaFiveStarEntry, GachaPoolPity, GachaPoolSummary, GachaRecord, Game,
@@ -122,12 +122,13 @@ pub fn normalize_pool(game: Game, gacha_type: &str) -> Option<&'static GachaPool
 
 /// 按卡池统计抽卡记录，`records` 的顺序不限。
 ///
-/// 三个主要卡池始终列出，其余的只在有记录时列出。`char_ids_by_name` 是本地已有角色的
-/// 名称 → ID，用于显示头像。
+/// 三个主要卡池始终列出，其余的只在有记录时列出。`char_ids_by_name` 与 `weapon_ids_by_name` 分别是
+/// 本地已有的角色，以及有图标的武器 / 光锥的名称 → ID，用于显示头像与图标。
 pub fn summarize_gacha(
     game: Game,
     records: &[GachaRecord],
     char_ids_by_name: &HashMap<String, u32>,
+    weapon_ids_by_name: &HashMap<String, u32>,
 ) -> Vec<GachaPoolSummary> {
     let pool_of = |record: &GachaRecord| {
         normalize_pool(game, &record.gacha_type)
@@ -144,7 +145,13 @@ pub fn summarize_gacha(
             own.sort_by_key(|record| gacha_id_order(&record.id));
             (pool.core || !own.is_empty()).then(|| {
                 let (five_stars, current_pity) = count_pulls(game, pool, &own);
-                summarize_pool(pool, &five_stars, current_pity, char_ids_by_name)
+                summarize_pool(
+                    pool,
+                    &five_stars,
+                    current_pity,
+                    char_ids_by_name,
+                    weapon_ids_by_name,
+                )
             })
         })
         .collect()
@@ -159,6 +166,7 @@ pub fn summarize_five_star_entries(
     pities: &[GachaPoolPity],
     entries: &[GachaFiveStarEntry],
     char_ids_by_name: &HashMap<String, u32>,
+    weapon_ids_by_name: &HashMap<String, u32>,
 ) -> Vec<GachaPoolSummary> {
     pools(game)
         .iter()
@@ -180,9 +188,25 @@ pub fn summarize_five_star_entries(
                 .iter()
                 .find(|pity| pity.pool_key == pool.key)
                 .map_or(0, |pity| pity.current_pity);
-            (pool.core || current_pity > 0 || !five_stars.is_empty())
-                .then(|| summarize_pool(pool, &five_stars, current_pity, char_ids_by_name))
+            (pool.core || current_pity > 0 || !five_stars.is_empty()).then(|| {
+                summarize_pool(
+                    pool,
+                    &five_stars,
+                    current_pity,
+                    char_ids_by_name,
+                    weapon_ids_by_name,
+                )
+            })
         })
+        .collect()
+}
+
+/// 抽到过的五星武器的名称，不含重复。只适用于《原神》的逐条记录。
+pub fn five_star_weapon_names(records: &[GachaRecord]) -> BTreeSet<&str> {
+    records
+        .iter()
+        .filter(|record| record.rank_type == "5" && record.item_type == "武器")
+        .map(|record| record.name.as_str())
         .collect()
 }
 
@@ -228,6 +252,7 @@ fn summarize_pool(
     five_stars: &[FiveStar],
     current_pity: u32,
     char_ids_by_name: &HashMap<String, u32>,
+    weapon_ids_by_name: &HashMap<String, u32>,
 ) -> GachaPoolSummary {
     // 已经换来五星的抽数。
     let mut spent = 0_u32;
@@ -241,6 +266,11 @@ fn summarize_pool(
             attempts += 1;
             wins += u32::from(!five_star.is_off_banner);
         }
+        let character_id = char_ids_by_name.get(five_star.name).copied();
+        let weapon_id = match character_id {
+            Some(_) => None,
+            None => weapon_ids_by_name.get(five_star.name).copied(),
+        };
         pulls.push(FiveStarPull {
             id: five_star.id.to_owned(),
             name: five_star.name.to_owned(),
@@ -249,7 +279,8 @@ fn summarize_pool(
             pity: five_star.pity,
             is_off_banner: five_star.is_off_banner,
             is_guaranteed: guaranteed,
-            character_id: char_ids_by_name.get(five_star.name).copied(),
+            character_id,
+            weapon_id,
         });
         guaranteed = five_star.is_off_banner;
     }
@@ -319,7 +350,7 @@ mod tests {
         }
 
         fn summary(&self) -> Vec<GachaPoolSummary> {
-            summarize_gacha(self.game, &self.records, &HashMap::new())
+            summarize_gacha(self.game, &self.records, &HashMap::new(), &HashMap::new())
         }
     }
 
@@ -532,19 +563,55 @@ mod tests {
         assert_eq!(pool.five_stars[0].time, "time-1000");
     }
 
+    /// 每个五星的 `(角色 ID, 图标 ID)`。
+    fn pull_ids(pool: &GachaPoolSummary) -> Vec<(Option<u32>, Option<u32>)> {
+        let pulls = pool.five_stars.iter();
+        pulls
+            .map(|pull| (pull.character_id, pull.weapon_id))
+            .collect()
+    }
+
+    fn known(ids: &[(&str, u32)]) -> HashMap<String, u32> {
+        let ids = ids.iter().map(|(name, id)| ((*name).to_owned(), *id));
+        ids.collect()
+    }
+
     #[test]
-    fn known_characters_carry_their_id() {
+    fn known_characters_and_weapons_carry_their_id() {
+        let mut puller = Puller::new(Game::Genshin);
+        for name in ["芙宁娜", "静水流涌之辉", "两者都有", "未知"] {
+            puller.pull("301", name, "5");
+        }
+        let characters = known(&[("芙宁娜", 10_000_089), ("两者都有", 1)]);
+        let weapons = known(&[("静水流涌之辉", 11_513), ("两者都有", 2)]);
+        let pools = summarize_gacha(Game::Genshin, &puller.records, &characters, &weapons);
+        assert_eq!(
+            pull_ids(find(&pools, "301")),
+            [
+                (None, None),
+                (Some(1), None),
+                (None, Some(11_513)),
+                (Some(10_000_089), None),
+            ],
+            "角色头像优先"
+        );
+    }
+
+    #[test]
+    fn only_five_star_weapons_are_listed_and_never_twice() {
         let mut puller = Puller::new(Game::Genshin);
         puller.pull("301", "芙宁娜", "5");
-        puller.pull("301", "未拥有的角色", "5");
-        let ids = HashMap::from([("芙宁娜".to_owned(), 10_000_089)]);
-        let pools = summarize_gacha(Game::Genshin, &puller.records, &ids);
-        let ids: Vec<_> = find(&pools, "301")
-            .five_stars
-            .iter()
-            .map(|pull| pull.character_id)
-            .collect();
-        assert_eq!(ids, [None, Some(10_000_089)]);
+        for (name, rank) in [
+            ("天空之翼", "5"),
+            ("西风剑", "4"),
+            ("风鹰剑", "5"),
+            ("天空之翼", "5"),
+        ] {
+            puller.pull("302", name, rank);
+            puller.records.last_mut().unwrap().item_type = "武器".to_owned();
+        }
+        let names = five_star_weapon_names(&puller.records);
+        assert_eq!(names, BTreeSet::from(["天空之翼", "风鹰剑"]));
     }
 
     fn entry(id: u32, pool_key: &str, name: &str, pity: u32, is_up: bool) -> GachaFiveStarEntry {
@@ -569,7 +636,8 @@ mod tests {
         pities: &[GachaPoolPity],
         entries: &[GachaFiveStarEntry],
     ) -> Vec<GachaPoolSummary> {
-        summarize_five_star_entries(Game::StarRail, pities, entries, &HashMap::new())
+        let none = HashMap::new();
+        summarize_five_star_entries(Game::StarRail, pities, entries, &none, &none)
     }
 
     /// 自选歪的角色之后，本地的常驻名单已不足以判断，名字也可能与名单相反。
@@ -646,15 +714,21 @@ mod tests {
     }
 
     #[test]
-    fn known_characters_among_entries_carry_their_id() {
-        let ids = HashMap::from([("流萤".to_owned(), 1310)]);
+    fn known_items_among_entries_carry_their_id() {
+        let characters = known(&[("流萤", 1310)]);
+        let weapons = known(&[("梦应归于何处", 23_025)]);
         let entries = [
             entry(1, "11", "流萤", 9, true),
             entry(2, "12", "梦应归于何处", 9, true),
+            entry(3, "12", "如泥酣眠", 9, false),
         ];
-        let pools = summarize_five_star_entries(Game::StarRail, &[], &entries, &ids);
-        assert_eq!(find(&pools, "11").five_stars[0].character_id, Some(1310));
-        assert_eq!(find(&pools, "12").five_stars[0].character_id, None);
+        let game = Game::StarRail;
+        let pools = summarize_five_star_entries(game, &[], &entries, &characters, &weapons);
+        assert_eq!(pull_ids(find(&pools, "11")), [(Some(1310), None)]);
+        assert_eq!(
+            pull_ids(find(&pools, "12")),
+            [(None, None), (None, Some(23_025))]
+        );
     }
 
     /// 同样的抽卡历史，两种来源应当得到完全相同的统计，只有时间不同。

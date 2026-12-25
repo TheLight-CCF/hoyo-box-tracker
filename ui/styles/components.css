@@ -27,6 +27,11 @@
     -webkit-user-drag: none;
   }
 
+  /* 完整显示武器与光锥。部分图标自带背景，因此不留边距，否则会露出一圈边框 */
+  &.item img {
+    object-fit: contain;
+  }
+
   .level {
     position: absolute;
     inset: auto 0 0;

@@ -115,9 +115,10 @@ mod tests {
 
     #[test]
     fn text_order_and_untracked_values_do_not_change_the_hash() {
-        let edits: [fn(&mut Value); 6] = [
+        let edits: [fn(&mut Value); 7] = [
             |entry| entry["name"] = json!("改名"),
             |entry| entry["equip"]["name"] = json!("改名"),
+            |entry| entry["equip"]["icon"] = json!("https://example.com/a.png"),
             |entry| entry["relics"][0]["properties"][0]["times"] = json!(9),
             |entry| {
                 let preview = json!({ "property_type": 52, "value": "3.2%", "is_preview": true });

@@ -20,11 +20,12 @@ use super::{
     client::{cookie_header, execute, execute_with_headers},
     constants as c, data_array,
     gacha::{PAGE_INTERVAL, missing_field, record_id, required_text, text},
+    item_icon,
     starrail::starrail_region,
 };
 use crate::{
     config::Cookie,
-    models::{GachaFiveStarEntry, GachaPoolPity, LatestGachaIds, gacha_id_order},
+    models::{GachaFiveStarEntry, GachaPoolPity, ItemIcon, LatestGachaIds, gacha_id_order},
 };
 
 /// 一次拉取的结果。
@@ -35,6 +36,8 @@ pub struct FetchedFiveStars {
     pub pities: Vec<GachaPoolPity>,
     /// 只含本地没有的新记录。
     pub entries: Vec<GachaFiveStarEntry>,
+    /// 读取过的全部五星的图标，包括本地已有的记录，因此以前同步的五星也能补上图标。可能重复。
+    pub items: Vec<ItemIcon>,
 }
 
 /// 拉取各卡池已垫的抽数，以及比 `latest_ids` 更新的全部五星；本地没有时拉取接口保留的全部五星。
@@ -116,6 +119,7 @@ impl ActPage<'_> {
                     });
                 }
 
+                fetched.items.extend(page.items);
                 let received = page.entries.len();
                 let is_new = |entry: &GachaFiveStarEntry| {
                     latest.is_none_or(|latest| gacha_id_order(&entry.id) > latest)
@@ -222,6 +226,7 @@ struct Page {
     current_pity: u32,
     /// 由新到旧。
     entries: Vec<GachaFiveStarEntry>,
+    items: Vec<ItemIcon>,
     /// 没有更多时为 `None`。
     next: Option<Cursor>,
 }
@@ -242,6 +247,7 @@ fn parse_page(envelope: &Value, pool_key: &str) -> Result<Page, FetchError> {
     // 刚抽到五星、还没有继续抽时，没有「已垫」这一项。
     let mut current_pity = None;
     let mut entries = Vec::new();
+    let mut items = Vec::new();
     for item in list {
         let pity = item
             .get("gacha_count")
@@ -253,6 +259,7 @@ fn parse_page(envelope: &Value, pool_key: &str) -> Result<Page, FetchError> {
             continue;
         }
         let details = &item["item"];
+        items.extend(item_icon(details, "item_id", "name"));
         entries.push(GachaFiveStarEntry {
             id: record_id(item)?,
             pool_key: pool_key.to_owned(),
@@ -275,6 +282,7 @@ fn parse_page(envelope: &Value, pool_key: &str) -> Result<Page, FetchError> {
     Ok(Page {
         current_pity: current_pity.unwrap_or_default(),
         entries,
+        items,
         next,
     })
 }
@@ -533,6 +541,12 @@ mod tests {
                 entry("5", "1", 6, false),
             ]
         );
+        let firefly = ItemIcon {
+            item_id: 1310,
+            name: "流萤".to_owned(),
+            icon: "https://example.com/a.png".to_owned(),
+        };
+        assert_eq!(fetched.items, vec![firefly; 3]);
 
         let requests: Vec<_> = fake.requests.try_iter().collect();
         assert_eq!(requests.len(), 6);
@@ -635,9 +649,11 @@ mod tests {
         let requests = fake.requests.try_iter().count();
         assert_eq!(requests, 1 + 3 + 4, "不应继续读取更早的分页");
 
-        // 没有新的五星时每个卡池只需要一次请求，已垫的抽数仍然更新。
-        let fetched = fetch(&fake, &[("11", "1010"), ("12", "5")]).await.unwrap();
-        assert!(ids(&fetched, "11").is_empty());
+        // 没有新的五星时每个卡池只需要一次请求，已垫的抽数仍然更新，已知的五星也能补上图标。
+        let latest = ["11", "12", "1", "21", "22"].map(|key| (key, "1010"));
+        let fetched = fetch(&fake, &latest).await.unwrap();
+        assert!(fetched.entries.is_empty());
+        assert_eq!(fetched.items.len(), 5 * 5);
         assert_eq!(
             pities(&fetched),
             [("11", 42), ("12", 3), ("1", 3), ("21", 3), ("22", 3)]
@@ -785,6 +801,7 @@ mod tests {
             (&*entry.id, &*entry.name, &*entry.item_type),
             ("5", "甲", "")
         );
+        assert!(fetched.items.is_empty(), "没有图标时忽略");
     }
 
     #[tokio::test]

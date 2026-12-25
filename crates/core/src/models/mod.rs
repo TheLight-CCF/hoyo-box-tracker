@@ -60,6 +60,15 @@ pub struct AccountSnapshot {
     pub characters: BTreeMap<u32, Character>,
 }
 
+impl AccountSnapshot {
+    /// 装备着的全部武器 / 光锥，多人装备同一种时会重复出现。
+    pub fn weapons(&self) -> impl Iterator<Item = &WeaponInfo> {
+        self.characters
+            .values()
+            .filter_map(|character| character.weapon_info.as_ref())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Character {
     pub id: u32,
@@ -87,9 +96,21 @@ pub struct WeaponInfo {
     pub id: u32,
     pub name: String,
     pub rarity: u32,
+    /// 图标图片的地址，供 [`AvatarCache`](crate::avatars::AvatarCache) 下载。旧快照中没有，为空。
+    pub icon: String,
     pub level: u32,
     /// 精炼 / 叠影等级。
     pub refinement: u32,
+}
+
+/// 一件物品及其图标，供 [`AvatarCache`](crate::avatars::AvatarCache) 下载。通常是武器或光锥，也可能
+/// 是抽到的角色。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemIcon {
+    pub item_id: u32,
+    pub name: String,
+    /// 图标图片的地址。
+    pub icon: String,
 }
 
 #[cfg(test)]
@@ -101,5 +122,13 @@ mod tests {
         for game in Game::ALL {
             assert_eq!(serde_json::to_value(game).unwrap(), game.as_str());
         }
+    }
+
+    #[test]
+    fn weapons_of_older_snapshots_have_no_icon() {
+        let saved =
+            r#"{ "id": 11401, "name": "西风剑", "rarity": 4, "level": 90, "refinement": 5 }"#;
+        let weapon: WeaponInfo = serde_json::from_str(saved).unwrap();
+        assert_eq!((weapon.id, weapon.level, &*weapon.icon), (11_401, 90, ""));
     }
 }

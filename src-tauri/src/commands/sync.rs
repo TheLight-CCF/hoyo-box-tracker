@@ -10,7 +10,7 @@ use hoyo_box_core::{
 use serde::Serialize;
 use tauri::State;
 
-use super::parse_game;
+use super::{icons::cache_box_icons, parse_game};
 use crate::{
     error::{CommandError, CommandResult},
     state::AppState,
@@ -60,13 +60,10 @@ pub async fn sync_game(state: State<'_, AppState>, game: String) -> CommandResul
     Ok(reports)
 }
 
-/// 联网同步一款游戏，成功后补齐本地缺少的角色头像。
+/// 联网同步一款游戏，成功后补齐本地缺少的角色头像与武器 / 光锥图标。
 async fn sync_online(state: &AppState, game: Game) -> CommandResult<SyncResult> {
     let result = sync(state, game, state.fetch(game)).await?;
-    // 数据已经保存，头像只影响展示，读取失败也不算同步失败。
-    if let Ok(Some(snapshot)) = state.latest_snapshot(game) {
-        state.avatars.download_missing(&snapshot).await;
-    }
+    cache_box_icons(state, game).await;
     Ok(result)
 }
 
