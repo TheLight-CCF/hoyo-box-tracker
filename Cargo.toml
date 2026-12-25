@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/core", "src-tauri"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 
 # 两个 crate 共用的依赖，其余依赖写在各自的 Cargo.toml 中。
