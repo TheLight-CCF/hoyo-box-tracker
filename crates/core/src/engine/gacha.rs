@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
-use crate::models::{FiveStarPull, GachaPoolSummary, GachaRecord, Game, gacha_id_order};
+use crate::models::{
+    FiveStarPull, GachaFiveStarEntry, GachaPoolPity, GachaPoolSummary, GachaRecord, Game,
+    gacha_id_order,
+};
 
 /// 共用保底的一组卡池。
 #[derive(Debug, PartialEq, Eq)]
@@ -48,7 +51,7 @@ const STARRAIL_POOLS: [GachaPool; 5] = [
     pool("22", "联动光锥跃迁", 80, true, false),
 ];
 
-/// 常驻五星。UP 池中抽到它们就是「歪」了；接口不返回当期 UP，只能以此判断。
+/// 常驻五星。UP 池中抽到它们就是「歪」了；逐条的抽卡记录不含当期 UP，只能以此判断。
 ///
 /// 角色与武器 / 光锥不会重名，因此合在一起。游戏新增常驻五星后需要更新。
 const GENSHIN_STANDARD: [&str; 18] = [
@@ -139,64 +142,131 @@ pub fn summarize_gacha(
                 .filter(|record| pool_of(record) == Some(pool.key))
                 .collect();
             own.sort_by_key(|record| gacha_id_order(&record.id));
-            (pool.core || !own.is_empty())
-                .then(|| summarize_pool(game, pool, &own, char_ids_by_name))
+            (pool.core || !own.is_empty()).then(|| {
+                let (five_stars, current_pity) = count_pulls(game, pool, &own);
+                summarize_pool(pool, &five_stars, current_pity, char_ids_by_name)
+            })
         })
         .collect()
 }
 
-/// `records` 须由旧到新排列。
-fn summarize_pool(
+/// 按卡池汇总米游社统计好的五星，`entries` 的顺序不限。结果与 [`summarize_gacha`] 的含义相同，只是
+/// 没有抽取时间。
+///
+/// 是否「歪」以官方的 `is_up` 为准，不使用本地的常驻名单：星铁可以自选歪的角色。
+pub fn summarize_five_star_entries(
+    game: Game,
+    pities: &[GachaPoolPity],
+    entries: &[GachaFiveStarEntry],
+    char_ids_by_name: &HashMap<String, u32>,
+) -> Vec<GachaPoolSummary> {
+    pools(game)
+        .iter()
+        .filter_map(|pool| {
+            let mut five_stars: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.pool_key == pool.key)
+                .map(|entry| FiveStar {
+                    id: &entry.id,
+                    name: &entry.name,
+                    item_type: &entry.item_type,
+                    time: "",
+                    pity: entry.pity,
+                    is_off_banner: pool.is_up && !entry.is_up,
+                })
+                .collect();
+            five_stars.sort_by_key(|five_star| gacha_id_order(five_star.id));
+            let current_pity = pities
+                .iter()
+                .find(|pity| pity.pool_key == pool.key)
+                .map_or(0, |pity| pity.current_pity);
+            (pool.core || current_pity > 0 || !five_stars.is_empty())
+                .then(|| summarize_pool(pool, &five_stars, current_pity, char_ids_by_name))
+        })
+        .collect()
+}
+
+/// 一次五星，尚未判定是大保底还是小保底。
+struct FiveStar<'a> {
+    id: &'a str,
+    name: &'a str,
+    item_type: &'a str,
+    time: &'a str,
+    pity: u32,
+    is_off_banner: bool,
+}
+
+/// 逐条累计抽数，返回其中的五星，以及最近一个五星之后的抽数。`records` 须由旧到新排列。
+fn count_pulls<'a>(
     game: Game,
     pool: &GachaPool,
-    records: &[&GachaRecord],
-    char_ids_by_name: &HashMap<String, u32>,
-) -> GachaPoolSummary {
-    let mut total_pulls = 0;
+    records: &[&'a GachaRecord],
+) -> (Vec<FiveStar<'a>>, u32) {
     let mut pity = 0;
-    let mut guaranteed = false;
-    // 小保底的次数，以及其中没有歪的次数。
-    let (mut attempts, mut wins) = (0_u32, 0_u32);
     let mut five_stars = Vec::new();
     for record in records {
-        total_pulls += 1;
         pity += 1;
         if record.rank_type != "5" {
             continue;
         }
-        let is_off_banner = pool.is_up && is_standard(game, &record.name);
-        if pool.is_up && !guaranteed {
-            attempts += 1;
-            wins += u32::from(!is_off_banner);
-        }
-        five_stars.push(FiveStarPull {
-            id: record.id.clone(),
-            name: record.name.clone(),
-            item_type: record.item_type.clone(),
-            time: record.time.clone(),
+        five_stars.push(FiveStar {
+            id: &record.id,
+            name: &record.name,
+            item_type: &record.item_type,
+            time: &record.time,
             pity,
-            is_off_banner,
-            is_guaranteed: guaranteed,
-            character_id: char_ids_by_name.get(&record.name).copied(),
+            is_off_banner: pool.is_up && is_standard(game, &record.name),
         });
         pity = 0;
-        guaranteed = is_off_banner;
     }
-    five_stars.reverse();
+    (five_stars, pity)
+}
 
-    let five_star_count = u32::try_from(five_stars.len()).unwrap_or(u32::MAX);
+/// 判定大小保底并汇总。`five_stars` 须由旧到新排列。
+fn summarize_pool(
+    pool: &GachaPool,
+    five_stars: &[FiveStar],
+    current_pity: u32,
+    char_ids_by_name: &HashMap<String, u32>,
+) -> GachaPoolSummary {
+    // 已经换来五星的抽数。
+    let mut spent = 0_u32;
+    let mut guaranteed = false;
+    // 小保底的次数，以及其中没有歪的次数。
+    let (mut attempts, mut wins) = (0_u32, 0_u32);
+    let mut pulls = Vec::with_capacity(five_stars.len());
+    for five_star in five_stars {
+        spent = spent.saturating_add(five_star.pity);
+        if pool.is_up && !guaranteed {
+            attempts += 1;
+            wins += u32::from(!five_star.is_off_banner);
+        }
+        pulls.push(FiveStarPull {
+            id: five_star.id.to_owned(),
+            name: five_star.name.to_owned(),
+            item_type: five_star.item_type.to_owned(),
+            time: five_star.time.to_owned(),
+            pity: five_star.pity,
+            is_off_banner: five_star.is_off_banner,
+            is_guaranteed: guaranteed,
+            character_id: char_ids_by_name.get(five_star.name).copied(),
+        });
+        guaranteed = five_star.is_off_banner;
+    }
+    pulls.reverse();
+
+    let five_star_count = u32::try_from(pulls.len()).unwrap_or(u32::MAX);
     GachaPoolSummary {
         pool_key: pool.key.to_owned(),
         name: pool.name.to_owned(),
         pity_limit: pool.pity_limit,
-        total_pulls,
-        current_pity: pity,
+        total_pulls: spent.saturating_add(current_pity),
+        current_pity,
         five_star_count,
-        avg_pulls: (five_star_count > 0)
-            .then(|| f64::from(total_pulls - pity) / f64::from(five_star_count)),
+        avg_pulls: (five_star_count > 0).then(|| f64::from(spent) / f64::from(five_star_count)),
         is_up_pool: pool.is_up,
         win_rate: (attempts > 0).then(|| f64::from(wins) / f64::from(attempts) * 100.0),
-        five_stars,
+        five_stars: pulls,
     }
 }
 
@@ -475,5 +545,161 @@ mod tests {
             .map(|pull| pull.character_id)
             .collect();
         assert_eq!(ids, [None, Some(10_000_089)]);
+    }
+
+    fn entry(id: u32, pool_key: &str, name: &str, pity: u32, is_up: bool) -> GachaFiveStarEntry {
+        GachaFiveStarEntry {
+            id: id.to_string(),
+            pool_key: pool_key.to_owned(),
+            name: name.to_owned(),
+            item_type: "角色".to_owned(),
+            pity,
+            is_up,
+        }
+    }
+
+    fn pity(pool_key: &str, current_pity: u32) -> GachaPoolPity {
+        GachaPoolPity {
+            pool_key: pool_key.to_owned(),
+            current_pity,
+        }
+    }
+
+    fn summarize_entries(
+        pities: &[GachaPoolPity],
+        entries: &[GachaFiveStarEntry],
+    ) -> Vec<GachaPoolSummary> {
+        summarize_five_star_entries(Game::StarRail, pities, entries, &HashMap::new())
+    }
+
+    /// 自选歪的角色之后，本地的常驻名单已不足以判断，名字也可能与名单相反。
+    #[test]
+    fn official_flag_decides_whether_an_entry_is_off_banner() {
+        // 接口由新到旧返回，途中流水号的位数会变化。
+        let entries = [
+            entry(1002, "11", "黄泉", 15, true),     // 大保底
+            entry(1001, "11", "流萤", 75, false),    // 小保底，歪了自选的角色
+            entry(1000, "11", "知更鸟", 60, true),   // 大保底
+            entry(999, "11", "布洛妮娅", 80, false), // 小保底，歪
+            entry(998, "11", "姬子", 70, true),      // 小保底，没歪
+        ];
+        let pools = summarize_entries(&[pity("11", 12)], &entries);
+        let pool = find(&pools, "11");
+        assert_eq!(
+            pulls(pool),
+            [
+                ("黄泉", 15, false, true),
+                ("流萤", 75, true, false),
+                ("知更鸟", 60, false, true),
+                ("布洛妮娅", 80, true, false),
+                ("姬子", 70, false, false),
+            ],
+            "由新到旧"
+        );
+        assert_eq!((pool.total_pulls, pool.current_pity), (312, 12));
+        assert_eq!(pool.five_star_count, 5);
+        assert_eq!(pool.avg_pulls, Some(60.0), "不含已垫的抽数");
+        // 三次小保底只有一次没歪，两次大保底不计。
+        let win_rate = pool.win_rate.unwrap();
+        assert!((win_rate - 100.0 / 3.0).abs() < 1e-9, "{win_rate}");
+        assert!(pool.five_stars.iter().all(|pull| pull.time.is_empty()));
+    }
+
+    #[test]
+    fn entries_of_standard_pools_never_lose() {
+        let entries = [
+            entry(1, "1", "姬子", 50, false),
+            entry(2, "1", "时节不居", 90, false),
+        ];
+        let pools = summarize_entries(&[pity("1", 3)], &entries);
+        let pool = find(&pools, "1");
+        assert_eq!(
+            pulls(pool),
+            [("时节不居", 90, false, false), ("姬子", 50, false, false)]
+        );
+        assert_eq!((pool.win_rate, pool.avg_pulls), (None, Some(70.0)));
+        assert_eq!(pool.total_pulls, 143);
+    }
+
+    #[test]
+    fn optional_pools_appear_with_entries_or_pity() {
+        let shown = |pities: &[GachaPoolPity], entries: &[GachaFiveStarEntry]| {
+            let pools = summarize_entries(pities, entries);
+            let keys = pools.iter().map(|pool| pool.pool_key.clone());
+            keys.collect::<Vec<_>>()
+        };
+        let none = ["11", "12", "1", "21", "22"].map(|key| pity(key, 0));
+        assert_eq!(shown(&none, &[]), ["11", "12", "1"]);
+        assert_eq!(shown(&[], &[]), ["11", "12", "1"]);
+        assert_eq!(shown(&[pity("22", 1)], &[]), ["11", "12", "1", "22"]);
+        let entries = [
+            entry(1, "21", "Saber", 9, true),
+            entry(2, "99", "未知", 9, true),
+        ];
+        assert_eq!(shown(&none, &entries), ["11", "12", "1", "21"]);
+
+        let empty = &summarize_entries(&none, &[])[0];
+        assert_eq!(
+            (empty.total_pulls, empty.avg_pulls, empty.win_rate),
+            (0, None, None)
+        );
+    }
+
+    #[test]
+    fn known_characters_among_entries_carry_their_id() {
+        let ids = HashMap::from([("流萤".to_owned(), 1310)]);
+        let entries = [
+            entry(1, "11", "流萤", 9, true),
+            entry(2, "12", "梦应归于何处", 9, true),
+        ];
+        let pools = summarize_five_star_entries(Game::StarRail, &[], &entries, &ids);
+        assert_eq!(find(&pools, "11").five_stars[0].character_id, Some(1310));
+        assert_eq!(find(&pools, "12").five_stars[0].character_id, None);
+    }
+
+    /// 同样的抽卡历史，两种来源应当得到完全相同的统计，只有时间不同。
+    #[test]
+    fn both_sources_agree_on_the_same_history() {
+        let mut puller = Puller::new(Game::StarRail);
+        puller.five_star("11", "流萤", 70);
+        puller.five_star("12", "如泥酣眠", 66);
+        puller.five_star("11", "姬子", 80);
+        puller.miss("1", 30);
+        puller.five_star("11", "黄泉", 12);
+        puller.five_star("1", "白露", 41);
+        puller.five_star("21", "瓦尔特", 3);
+        puller.miss("11", 25);
+        puller.miss("22", 4);
+
+        let mut expected = puller.summary();
+        let mut pities = Vec::new();
+        let mut entries = Vec::new();
+        for pool in &mut expected {
+            pities.push(pity(&pool.pool_key, pool.current_pity));
+            for pull in &mut pool.five_stars {
+                pull.time.clear();
+                entries.push(GachaFiveStarEntry {
+                    id: pull.id.clone(),
+                    pool_key: pool.pool_key.clone(),
+                    name: pull.name.clone(),
+                    item_type: pull.item_type.clone(),
+                    pity: pull.pity,
+                    is_up: pool.is_up_pool && !pull.is_off_banner,
+                });
+            }
+        }
+        assert_eq!(keys(&expected), ["11", "12", "1", "21", "22"]);
+        assert_eq!(summarize_entries(&pities, &entries), expected);
+    }
+
+    /// 抽数由服务器给出，异常大的数值不应使程序崩溃。
+    #[test]
+    fn absurd_counts_do_not_overflow() {
+        let entries = [
+            entry(1, "11", "甲", u32::MAX, true),
+            entry(2, "11", "乙", u32::MAX, true),
+        ];
+        let pools = summarize_entries(&[pity("11", u32::MAX)], &entries);
+        assert_eq!(pools[0].total_pulls, u32::MAX);
     }
 }

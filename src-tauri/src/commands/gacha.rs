@@ -8,10 +8,10 @@ use std::{
 
 use hoyo_box_core::{
     db::DbError,
-    engine::summarize_gacha,
-    fetcher::FetchedGacha,
-    models::{GachaOverview, GachaSource, GachaSyncMode, Game, LatestGachaIds},
-    sync::SyncError,
+    engine::{summarize_five_star_entries, summarize_gacha},
+    fetcher::{FetchedFiveStars, FetchedGacha},
+    models::{GachaCutoffs, GachaData, GachaOverview, GachaSource, GachaSyncMode, Game},
+    sync::{GachaFetch, SyncError},
 };
 use serde::Serialize;
 use tauri::State;
@@ -22,31 +22,34 @@ use crate::{
     state::{AppState, local_gacha_uid},
 };
 
+/// `added` 与 `total` 的单位取决于 `source`：`miyoushe` 只提供五星，其余来源提供逐条的记录。
 #[derive(Debug, Serialize)]
 pub struct GachaSyncReport {
-    /// 实际使用的访问凭证来源。
+    /// 实际使用的来源。
     source: GachaSource,
-    /// 本次新增的条数。
+    /// 本次新增的条数；`miyoushe` 则是新增的五星数。
     added: usize,
-    /// 本地保存的总条数。
+    /// 本地保存的总条数；`miyoushe` 则是各卡池的总抽数之和，与统计中的 `total_pulls` 一致。
     total: usize,
     /// 本次同步的时间（毫秒时间戳）。
     synced_at: i64,
 }
 
 /// 各卡池的抽卡统计，只读取本地数据。从未同步过时 `last_synced_at` 为 `null`。
+///
+/// 同一账号可能既有逐条的记录，又有米游社统计的五星，此时展示最近同步的一种。
 #[tauri::command(async)]
 pub fn get_gacha_summary(state: State<'_, AppState>, game: String) -> CommandResult<GachaOverview> {
     let game = parse_game(&game)?;
     let auth = state.auth_status()?;
-    let (uid, last_synced_at, records) = state.with_db(|db| {
+    let (uid, latest) = state.with_db(|db| {
         let Some(uid) = local_gacha_uid(db, &auth, game)? else {
-            return Ok::<_, DbError>((None, None, Vec::new()));
+            return Ok::<_, DbError>((None, None));
         };
-        let last_synced_at = db.last_gacha_synced_at(game, &uid)?;
-        let records = db.gacha_records(game, &uid)?;
-        Ok((Some(uid), last_synced_at, records))
+        let latest = db.latest_gacha_data(game, &uid)?;
+        Ok((Some(uid), latest))
     })?;
+    let (last_synced_at, data) = latest.unzip();
     // 抽卡记录只有角色名，借助快照找到 ID 才能显示已缓存的头像。
     let char_ids_by_name: HashMap<_, _> = state
         .latest_snapshot(game)?
@@ -59,7 +62,13 @@ pub fn get_gacha_summary(state: State<'_, AppState>, game: String) -> CommandRes
         uid,
         last_synced_at,
         cooldown_secs: state.gacha_cooldown.remaining_secs(game),
-        pools: summarize_gacha(game, &records, &char_ids_by_name),
+        pools: match data {
+            Some(GachaData::Records(records)) => summarize_gacha(game, &records, &char_ids_by_name),
+            Some(GachaData::FiveStars { pities, entries }) => {
+                summarize_five_star_entries(game, &pities, &entries, &char_ids_by_name)
+            }
+            None => summarize_gacha(game, &[], &char_ids_by_name),
+        },
     })
 }
 
@@ -76,8 +85,8 @@ pub async fn sync_gacha(
 ) -> CommandResult<GachaSyncReport> {
     let game = parse_game(&game)?;
     let mode = parse_mode(mode)?;
-    sync(&state, game, full.unwrap_or_default(), |latest_ids| {
-        state.fetch_gacha(game, mode, latest_ids)
+    sync(&state, game, full.unwrap_or_default(), |cutoffs| {
+        state.fetch_gacha(game, mode, cutoffs)
     })
     .await
 }
@@ -99,18 +108,23 @@ pub(super) async fn sync<F>(
     state: &AppState,
     game: Game,
     full: bool,
-    fetch: impl FnOnce(LatestGachaIds) -> F,
+    fetch: impl FnOnce(GachaCutoffs) -> F,
 ) -> CommandResult<GachaSyncReport>
 where
-    F: Future<Output = Result<(GachaSource, FetchedGacha), SyncError>>,
+    F: Future<Output = Result<GachaFetch, SyncError>>,
 {
     let permit = state.gacha_cooldown.acquire(game)?;
-    let mut latest_ids = state.with_db(|db| db.latest_gacha_ids(game))?;
+    let mut cutoffs = state.with_db(|db| {
+        Ok::<_, DbError>(GachaCutoffs {
+            records: db.latest_gacha_ids(game)?,
+            five_stars: db.latest_five_star_ids(game)?,
+        })
+    })?;
     if full {
         // 保存时会忽略已有的记录，因此重新拉取不会产生重复。
-        latest_ids.clear();
+        cutoffs = GachaCutoffs::default();
     }
-    let (source, FetchedGacha { uid, records }) = fetch(latest_ids).await.inspect_err(|err| {
+    let fetched = fetch(cutoffs).await.inspect_err(|err| {
         tracing::warn!(
             game = game.as_str(),
             code = err.code(),
@@ -119,21 +133,9 @@ where
     })?;
     permit.start_cooldown();
 
+    let source = fetched.source();
     let synced_at = now_millis();
-    // 从游戏缓存同步而接口没有返回任何记录时，不知道属于哪个角色，也就没有可以保存的内容。
-    let Some(uid) = uid else {
-        tracing::info!(game = game.as_str(), ?source, "没有查询到抽卡记录");
-        return Ok(GachaSyncReport {
-            source,
-            added: 0,
-            total: 0,
-            synced_at,
-        });
-    };
-    let (added, total) = state.with_db(|db| {
-        let added = db.upsert_gacha_records(game, &uid, synced_at, &records)?;
-        Ok::<_, DbError>((added, db.gacha_records(game, &uid)?.len()))
-    })?;
+    let (added, total) = save(state, game, synced_at, fetched)?;
     tracing::info!(
         game = game.as_str(),
         ?source,
@@ -148,6 +150,38 @@ where
         total,
         synced_at,
     })
+}
+
+/// 保存拉取到的数据，返回新增与总计的数量，单位见 [`GachaSyncReport`]。
+fn save(
+    state: &AppState,
+    game: Game,
+    synced_at: i64,
+    fetched: GachaFetch,
+) -> Result<(usize, usize), DbError> {
+    match fetched {
+        GachaFetch::Records { fetched, .. } => {
+            let FetchedGacha { uid, records } = fetched;
+            // 从游戏缓存同步而接口没有返回任何记录时，不知道属于哪个角色，也就没有可以保存的内容。
+            let Some(uid) = uid else {
+                return Ok((0, 0));
+            };
+            state.with_db(|db| {
+                let added = db.upsert_gacha_records(game, &uid, synced_at, &records)?;
+                Ok((added, db.gacha_records(game, &uid)?.len()))
+            })
+        }
+        GachaFetch::FiveStars(fetched) => state.with_db(|db| {
+            let FetchedFiveStars { uid, .. } = &fetched;
+            let added =
+                db.upsert_five_stars(game, uid, synced_at, &fetched.pities, &fetched.entries)?;
+            // 增量同步只取得新的五星，总抽数须由本地保存的全部五星得出。
+            let (pities, entries) = db.five_stars(game, uid)?;
+            let pools = summarize_five_star_entries(game, &pities, &entries, &HashMap::new());
+            let total = pools.iter().map(|pool| pool.total_pulls as usize).sum();
+            Ok((added, total))
+        }),
+    }
 }
 
 fn now_millis() -> i64 {

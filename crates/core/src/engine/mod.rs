@@ -15,7 +15,7 @@ mod starrail;
 
 pub use ai_context::{ai_context, format_ai_context_lines};
 pub use diff::{carry_over, diff};
-pub use gacha::{GachaPool, normalize_pool, summarize_gacha};
+pub use gacha::{GachaPool, normalize_pool, summarize_five_star_entries, summarize_gacha};
 pub use genshin::convert_genshin;
 pub use hash::build_hash;
 pub use roster::{CharacterSummary, SetCount, roster};

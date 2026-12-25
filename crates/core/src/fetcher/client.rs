@@ -120,11 +120,21 @@ fn with_page(builder: RequestBuilder, page: Option<&RecordPage>) -> RequestBuild
 
 /// 执行请求并校验响应信封。日志只记录路径，不含查询参数、请求头与正文。
 pub(crate) async fn execute(http: &Client, request: Request) -> Result<Value, FetchError> {
+    let (_, envelope) = execute_with_headers(http, request).await?;
+    Ok(envelope)
+}
+
+/// 与 [`execute`] 相同，并返回响应头。其中可能有 `Set-Cookie`，不能写入日志。
+pub(super) async fn execute_with_headers(
+    http: &Client,
+    request: Request,
+) -> Result<(HeaderMap, Value), FetchError> {
     let path = request.url().path().to_owned();
     tracing::debug!(%path, "请求米游社接口");
 
     let response = http.execute(request).await?;
     let status = response.status();
+    let headers = response.headers().clone();
     let bytes = response.bytes().await?;
     tracing::debug!(%path, %status, bytes = bytes.len(), "收到米游社响应");
 
@@ -132,7 +142,7 @@ pub(crate) async fn execute(http: &Client, request: Request) -> Result<Value, Fe
         // 非 2xx 时仍优先采用业务返回码，它比 HTTP 状态更具体。
         Err(err) if status.is_success() || err.retcode().is_some() => Err(err),
         _ if !status.is_success() => Err(FetchError::HttpStatus(status.as_u16())),
-        result => result,
+        result => Ok((headers, result?)),
     }
 }
 
@@ -162,11 +172,8 @@ fn parse_envelope(bytes: &[u8]) -> Result<Value, FetchError> {
     Ok(envelope)
 }
 
-fn default_headers(
-    cookie: &Cookie,
-    device_id: Option<&str>,
-    device_fp: Option<&str>,
-) -> Result<HeaderMap, FetchError> {
+/// 确认 Cookie 含有登录凭证，并转换为请求头。结果标记为敏感，不会出现在调试输出中。
+pub(super) fn cookie_header(cookie: &Cookie) -> Result<HeaderValue, FetchError> {
     if !TOKEN_KEYS.iter().any(|key| cookie.get(key).is_some()) {
         return Err(FetchError::InvalidCookie(
             "缺少 ltoken_v2 或 cookie_token_v2，请重新扫码登录，或从浏览器开发者工具的 Network 面板复制完整 Cookie",
@@ -178,9 +185,18 @@ fn default_headers(
         ));
     }
 
-    let mut cookie_value = HeaderValue::from_str(cookie.expose())
+    let mut value = HeaderValue::from_str(cookie.expose())
         .map_err(|_| FetchError::InvalidCookie("含有中文或换行等非法字符"))?;
-    cookie_value.set_sensitive(true);
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn default_headers(
+    cookie: &Cookie,
+    device_id: Option<&str>,
+    device_fp: Option<&str>,
+) -> Result<HeaderMap, FetchError> {
+    let cookie_value = cookie_header(cookie)?;
 
     let user_agent = format!("{}{}", c::USER_AGENT_PREFIX, c::APP_VERSION);
     let user_agent =

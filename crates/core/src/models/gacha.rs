@@ -29,6 +29,28 @@ pub struct GachaRecord {
     pub time: String,
 }
 
+/// 米游社统计的一次五星。没有抽取时间，但直接给出所用的抽数与是否为 UP。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GachaFiveStarEntry {
+    /// 与 [`GachaRecord::id`] 同样的流水号。
+    pub id: String,
+    /// 与 [`GachaRecord::pool_key`] 取值相同。
+    pub pool_key: String,
+    pub name: String,
+    pub item_type: String,
+    /// 距上一个五星的抽数，含本次。
+    pub pity: u32,
+    /// 是否为当期 UP，即没有「歪」。不是 UP 池时没有意义。
+    pub is_up: bool,
+}
+
+/// 一个卡池已垫的抽数，即最近一个五星之后的抽数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GachaPoolPity {
+    pub pool_key: String,
+    pub current_pity: u32,
+}
+
 /// 流水号的比较依据：先比较长度，再比较内容，等同于按数值比较，又不必担心超出整数的范围。
 pub fn gacha_id_order(id: &str) -> (usize, &str) {
     (id.len(), id)
@@ -37,13 +59,36 @@ pub fn gacha_id_order(id: &str) -> (usize, &str) {
 /// 本地各账号、各卡池最新的流水号：UID → [`GachaRecord::pool_key`] → 流水号。
 pub type LatestGachaIds = HashMap<String, HashMap<String, String>>;
 
-/// 访问凭证的来源。
+/// 增量拉取的截止点。两种数据各自保存，截止点不能混用：最新的一抽通常晚于最新的五星。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GachaCutoffs {
+    /// 逐条的抽卡记录。
+    pub records: LatestGachaIds,
+    /// 米游社统计的五星。
+    pub five_stars: LatestGachaIds,
+}
+
+/// 本地保存的抽卡数据，两种来源的格式不同。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GachaData {
+    /// 逐条的抽卡记录。
+    Records(Vec<GachaRecord>),
+    /// 米游社统计的五星。
+    FiveStars {
+        pities: Vec<GachaPoolPity>,
+        entries: Vec<GachaFiveStarEntry>,
+    },
+}
+
+/// 抽卡数据的来源。前两种都需要登录，原神使用 `Stoken`，星铁使用 `Miyoushe`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GachaSource {
-    /// 用扫码登录保存的 stoken 换取。
+    /// 用扫码登录保存的 stoken 换取访问凭证，得到逐条的抽卡记录。
     Stoken,
-    /// 取自本机游戏的网页缓存。
+    /// 米游社的「跃迁记录统计」页，只有五星与已垫的抽数。
+    Miyoushe,
+    /// 使用本机游戏网页缓存中的访问凭证，得到逐条的抽卡记录。
     Cache,
 }
 
@@ -51,10 +96,12 @@ pub enum GachaSource {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GachaSyncMode {
-    /// 先用 stoken，它不可用时改读游戏缓存。
+    /// 先用登录凭证，它不可用时改读游戏缓存。
     #[default]
     Auto,
+    /// 只用登录凭证：原神是 [`GachaSource::Stoken`]，星铁是 [`GachaSource::Miyoushe`]。
     Stoken,
+    /// 只读游戏缓存。
     Cache,
 }
 
@@ -101,6 +148,7 @@ pub struct FiveStarPull {
     pub id: String,
     pub name: String,
     pub item_type: String,
+    /// 来源没有提供时为空，见 [`GachaFiveStarEntry`]。
     pub time: String,
     /// 距上一个五星的抽数，含本次，从 1 算起。
     pub pity: u32,
@@ -167,8 +215,13 @@ mod tests {
         for mode in GachaSyncMode::ALL {
             assert_eq!(serde_json::to_value(mode).unwrap(), mode.as_str());
         }
-        assert_eq!(serde_json::to_value(GachaSource::Cache).unwrap(), "cache");
-        assert_eq!(serde_json::to_value(GachaSource::Stoken).unwrap(), "stoken");
+        for (source, expected) in [
+            (GachaSource::Stoken, "stoken"),
+            (GachaSource::Miyoushe, "miyoushe"),
+            (GachaSource::Cache, "cache"),
+        ] {
+            assert_eq!(serde_json::to_value(source).unwrap(), expected);
+        }
     }
 
     #[test]

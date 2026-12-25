@@ -70,4 +70,29 @@ pub const STARRAIL_GACHA_LOG_URL: &str =
 pub const STARRAIL_COLLAB_GACHA_LOG_URL: &str =
     "https://public-operation-hkrpg.mihoyo.com/common/hkrpg_gacha_record/api/getLdGachaLog";
 
+// 米游社「跃迁记录统计」页，核对自官方页面的脚本与文案配置：
+// <https://act.mihoyo.com/sr/event/gt-aio/gacha-records/index.html>
+
+/// 活动页的 `Origin`。
+pub const ACT_ORIGIN: &str = "https://act.mihoyo.com";
+pub const ACT_REFERER: &str = "https://act.mihoyo.com/";
+/// 以米游社 Cookie 选定一个游戏角色，换取活动页的会话凭证 [`BADGE_TOKEN_COOKIE`]。不需要 DS。
+pub const BADGE_LOGIN_URL: &str = "https://api-takumi.mihoyo.com/common/badge/v1/login/account";
+/// 会话凭证的 Cookie 名称，由 [`BADGE_LOGIN_URL`] 的 `Set-Cookie` 返回。
+pub const BADGE_TOKEN_COOKIE: &str = "e_hkrpg_token";
+/// 某个卡池的已垫抽数与每个五星所用的抽数，由新到旧分页。
+pub const STARRAIL_FIVE_STAR_LIST_URL: &str =
+    "https://act-api-takumi.mihoyo.com/event/rpg_gacha_record/five_star_list";
+/// 各卡池的 `gacha_type`，与 [`STARRAIL_FIVE_STAR_LIST_URL`] 所用的枚举一一对应。
+///
+/// 枚举取自页面的文案配置（脚本中的 `appId` 对应的 mi18n 文件）里的 `wrap_configs`，脚本本身并不
+/// 齐全。页面还能查询始发跃迁（`GachaType_Newbie`），本程序不展示它。
+pub const STARRAIL_FIVE_STAR_POOLS: [(&str, &str); 5] = [
+    ("11", "GachaType_AvatarUp"),
+    ("12", "GachaType_EquipmentUp"),
+    ("1", "GachaType_Standard"),
+    ("21", "GachaType_CollabAvatarUp"),
+    ("22", "GachaType_CollabEquipmentUp"),
+];
+
 pub const REQUEST_TIMEOUT_SECS: u64 = 30;

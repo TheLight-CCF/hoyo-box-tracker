@@ -7,8 +7,11 @@ const { invoke } = window.__TAURI__.core;
 
 export const syncGame = (game) => invoke("sync_game", { game });
 /**
- * `mode` 为 `auto`（先用登录凭证，不可用时改读游戏缓存）、`stoken` 或 `cache`；`full` 为 true 时重新
- * 拉取官方保留的全部记录，而不只是新增的部分。
+ * `mode` 为 `auto`（先用登录凭证，不可用时改读游戏缓存）、`stoken`（只用登录凭证）或 `cache`；
+ * `full` 为 true 时重新拉取官方保留的全部记录，而不只是新增的部分。
+ *
+ * 返回 `{ source, added, total, synced_at }`。`source` 为 `miyoushe` 时，`added` 是新增的五星数，
+ * `total` 是总抽数；其余来源都是记录的条数。
  */
 export const syncGacha = (game, mode = "auto", full = false) =>
   invoke("sync_gacha", { game, mode, full });

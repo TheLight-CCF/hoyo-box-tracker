@@ -36,6 +36,20 @@ impl Cookie {
             .map(|(_, value)| value.trim())
             .filter(|value| !value.is_empty())
     }
+
+    /// 加入一个字段，取代原有的同名字段：从浏览器完整复制的 Cookie 中可能有过期的旧值。
+    pub(crate) fn with(&self, name: &str, value: &str) -> Self {
+        let mut pairs: Vec<_> = self
+            .0
+            .split(';')
+            .map(str::trim)
+            .filter(|pair| !pair.is_empty())
+            .filter(|pair| pair.split('=').next().map(str::trim) != Some(name))
+            .map(str::to_owned)
+            .collect();
+        pairs.push(format!("{name}={value}"));
+        Self(pairs.join("; "))
+    }
 }
 
 impl fmt::Debug for Cookie {
@@ -155,7 +169,7 @@ impl AppConfig {
     }
 
     /// 同步某款游戏所用的角色。UID 由 `.env` 指定且不属于已保存的账号时，只有 UID 可知。
-    fn role(&self, game: Game) -> Option<GameRole> {
+    pub(crate) fn role(&self, game: Game) -> Option<GameRole> {
         let uid = self.uid(game)?;
         let game_biz = game_biz(game);
         let mut saved = self.account.iter().flat_map(|account| &account.game_roles);
@@ -370,5 +384,15 @@ mod tests {
         assert_eq!(cookie.get("DEVICEFP"), Some("38d7"));
         assert_eq!(cookie.get("empty"), None);
         assert_eq!(cookie.get("missing"), None);
+    }
+
+    #[test]
+    fn added_cookie_field_replaces_the_stale_one() {
+        let cookie = Cookie::new("a=1; token=stale; my_token=keep;token = older;b=x==");
+        let updated = cookie.with("token", "fresh=");
+        assert_eq!(updated.expose(), "a=1; my_token=keep; b=x==; token=fresh=");
+        assert_eq!(cookie.get("token"), Some("stale"), "不改动原来的 Cookie");
+        assert_eq!(Cookie::new("").with("a", "1").expose(), "a=1");
+        assert_eq!(format!("{updated:?}"), "Cookie(***)");
     }
 }

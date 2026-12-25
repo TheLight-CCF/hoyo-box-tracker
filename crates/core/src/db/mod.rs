@@ -1,7 +1,11 @@
-//! SQLite 持久化：`snapshots` 存完整快照，`diff_events` 存变更事件，`gacha_records` 存抽卡记录。
+//! SQLite 持久化：`snapshots` 存完整快照，`diff_events` 存变更事件，`gacha_records` 存逐条的抽卡
+//! 记录，`gacha_five_star_records` 存米游社统计的五星。
 //!
-//! 写入口只有两个：[`Database::record`] 先与最新快照对比，没有变化就不新增记录；
-//! [`Database::upsert_gacha_records`] 忽略已有的抽卡记录。
+//! 写入口只有三个：[`Database::record`] 先与最新快照对比，没有变化就不新增记录；
+//! [`Database::upsert_gacha_records`] 与 [`Database::upsert_five_stars`] 忽略已有的抽卡记录。
+//!
+//! 两种抽卡数据各自保存、互不影响：来源与起止时间都不同，合并后抽数会重复计算。展示时只取最近
+//! 同步的一种，见 [`Database::latest_gacha_data`]。
 
 use std::{fs, io, path::Path};
 
@@ -13,7 +17,10 @@ use thiserror::Error;
 use crate::{
     engine::{carry_over, diff},
     fetcher::serialize_error,
-    models::{AccountSnapshot, DiffEvent, GachaRecord, Game, LatestGachaIds},
+    models::{
+        AccountSnapshot, DiffEvent, GachaData, GachaFiveStarEntry, GachaPoolPity, GachaRecord,
+        Game, LatestGachaIds,
+    },
 };
 
 /// 相对于 [`crate::paths::app_root`] 的默认数据库位置。
@@ -61,6 +68,27 @@ CREATE TABLE IF NOT EXISTS gacha_sync_meta (
     uid       TEXT    NOT NULL,
     synced_at INTEGER NOT NULL, -- 最近一次同步抽卡记录的时间（毫秒时间戳）
     PRIMARY KEY (game, uid)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS gacha_five_star_records (
+    game      TEXT    NOT NULL,
+    uid       TEXT    NOT NULL,
+    pool_key  TEXT    NOT NULL,
+    id        TEXT    NOT NULL, -- 十进制流水号，按 LENGTH(id), id 排序即为由旧到新
+    name      TEXT    NOT NULL,
+    item_type TEXT    NOT NULL,
+    pity      INTEGER NOT NULL, -- 距上一个五星的抽数，含本次
+    is_up     INTEGER NOT NULL,
+    PRIMARY KEY (game, uid, pool_key, id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS gacha_five_star_meta (
+    game         TEXT    NOT NULL,
+    uid          TEXT    NOT NULL,
+    pool_key     TEXT    NOT NULL,
+    current_pity INTEGER NOT NULL, -- 已垫的抽数
+    synced_at    INTEGER NOT NULL, -- 最近一次同步五星统计的时间（毫秒时间戳）
+    PRIMARY KEY (game, uid, pool_key)
 ) WITHOUT ROWID;
 ";
 
@@ -247,7 +275,7 @@ impl Database {
         records.collect()
     }
 
-    /// 保存一次拉取到的抽卡记录并更新同步时间，返回新增的条数。已有的记录保持不变。
+    /// 保存一次拉取到的逐条记录并更新同步时间，返回新增的条数。已有的记录保持不变。
     ///
     /// 没有新记录时同样要调用，以更新同步时间。
     pub fn upsert_gacha_records(
@@ -291,7 +319,117 @@ impl Database {
         Ok(added)
     }
 
-    /// 该账号的全部抽卡记录，由旧到新。
+    /// 保存一次拉取到的五星统计，返回新增的五星数。已有的五星保持不变，已垫的抽数与同步时间总是
+    /// 以本次为准。
+    pub fn upsert_five_stars(
+        &mut self,
+        game: Game,
+        uid: &str,
+        synced_at: i64,
+        pities: &[GachaPoolPity],
+        entries: &[GachaFiveStarEntry],
+    ) -> Result<usize, DbError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut added = 0;
+        {
+            let mut statement = tx.prepare(
+                "INSERT OR IGNORE INTO gacha_five_star_records
+                     (game, uid, pool_key, id, name, item_type, pity, is_up)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for entry in entries {
+                added += statement.execute(params![
+                    game.as_str(),
+                    uid,
+                    entry.pool_key,
+                    entry.id,
+                    entry.name,
+                    entry.item_type,
+                    entry.pity,
+                    entry.is_up,
+                ])?;
+            }
+            let mut statement = tx.prepare(
+                "INSERT INTO gacha_five_star_meta (game, uid, pool_key, current_pity, synced_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (game, uid, pool_key) DO UPDATE SET
+                     current_pity = excluded.current_pity, synced_at = excluded.synced_at",
+            )?;
+            for pity in pities {
+                statement.execute(params![
+                    game.as_str(),
+                    uid,
+                    pity.pool_key,
+                    pity.current_pity,
+                    synced_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(added)
+    }
+
+    /// 该账号最近同步的一种抽卡数据及其同步时间（毫秒时间戳）；从未同步过时返回 `None`。
+    pub fn latest_gacha_data(
+        &self,
+        game: Game,
+        uid: &str,
+    ) -> Result<Option<(i64, GachaData)>, DbError> {
+        let records_at = self.last_gacha_synced_at(game, uid)?;
+        let five_stars_at = self.last_five_stars_synced_at(game, uid)?;
+        Ok(match (records_at, five_stars_at) {
+            (records_at, Some(synced_at)) if records_at.is_none_or(|at| at < synced_at) => {
+                let (pities, entries) = self.five_stars(game, uid)?;
+                Some((synced_at, GachaData::FiveStars { pities, entries }))
+            }
+            (Some(synced_at), _) => {
+                let records = self.gacha_records(game, uid)?;
+                Some((synced_at, GachaData::Records(records)))
+            }
+            (None, _) => None,
+        })
+    }
+
+    /// 该账号各卡池已垫的抽数，以及全部五星（由旧到新）。
+    pub fn five_stars(
+        &self,
+        game: Game,
+        uid: &str,
+    ) -> Result<(Vec<GachaPoolPity>, Vec<GachaFiveStarEntry>), DbError> {
+        let account = params![game.as_str(), uid];
+        let mut statement = self.conn.prepare(
+            "SELECT pool_key, current_pity FROM gacha_five_star_meta
+             WHERE game = ?1 AND uid = ?2",
+        )?;
+        let pities = statement.query_map(account, |row| {
+            Ok(GachaPoolPity {
+                pool_key: row.get(0)?,
+                current_pity: row.get(1)?,
+            })
+        })?;
+        let pities = pities.collect::<Result<_, _>>()?;
+        let mut statement = self.conn.prepare(
+            "SELECT id, pool_key, name, item_type, pity, is_up
+             FROM gacha_five_star_records
+             WHERE game = ?1 AND uid = ?2
+             ORDER BY LENGTH(id), id",
+        )?;
+        let entries = statement.query_map(account, |row| {
+            Ok(GachaFiveStarEntry {
+                id: row.get(0)?,
+                pool_key: row.get(1)?,
+                name: row.get(2)?,
+                item_type: row.get(3)?,
+                pity: row.get(4)?,
+                is_up: row.get(5)?,
+            })
+        })?;
+        Ok((pities, entries.collect::<Result<_, _>>()?))
+    }
+
+    /// 该账号的全部逐条记录，由旧到新。
     pub fn gacha_records(&self, game: Game, uid: &str) -> Result<Vec<GachaRecord>, DbError> {
         let mut statement = self.conn.prepare(
             "SELECT id, gacha_type, pool_key, item_id, name, item_type, rank_type, time
@@ -316,18 +454,27 @@ impl Database {
         Ok(records.collect::<Result<_, _>>()?)
     }
 
-    /// 某款游戏各账号、各卡池最新的流水号，用于增量拉取。
+    /// 某款游戏各账号、各卡池最新一条逐条记录的流水号，用于增量拉取。
     ///
     /// 一次取出全部账号：从游戏缓存同步时，收到第一条记录后才知道属于哪个账号。
     pub fn latest_gacha_ids(&self, game: Game) -> Result<LatestGachaIds, DbError> {
-        let mut statement = self.conn.prepare(
+        self.latest_ids("gacha_records", game)
+    }
+
+    /// 某款游戏各账号、各卡池最新一个五星的流水号，用于增量拉取五星统计。
+    pub fn latest_five_star_ids(&self, game: Game) -> Result<LatestGachaIds, DbError> {
+        self.latest_ids("gacha_five_star_records", game)
+    }
+
+    fn latest_ids(&self, table: &'static str, game: Game) -> Result<LatestGachaIds, DbError> {
+        let mut statement = self.conn.prepare(&format!(
             "SELECT uid, pool_key, id FROM (
                  SELECT uid, pool_key, id, ROW_NUMBER() OVER (
                      PARTITION BY uid, pool_key ORDER BY LENGTH(id) DESC, id DESC
                  ) AS position
-                 FROM gacha_records WHERE game = ?1
-             ) WHERE position = 1",
-        )?;
+                 FROM {table} WHERE game = ?1
+             ) WHERE position = 1"
+        ))?;
         let rows = statement.query_map([game.as_str()], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         })?;
@@ -339,7 +486,7 @@ impl Database {
         Ok(latest)
     }
 
-    /// 该账号最近一次同步抽卡记录的时间（毫秒时间戳）；从未同步过时返回 `None`。
+    /// 该账号最近一次同步逐条记录的时间（毫秒时间戳）；从未同步过时返回 `None`。
     pub fn last_gacha_synced_at(&self, game: Game, uid: &str) -> Result<Option<i64>, DbError> {
         let synced_at = self
             .conn
@@ -352,12 +499,26 @@ impl Database {
         Ok(synced_at)
     }
 
-    /// 最近一次同步某款游戏抽卡记录的账号；从未同步过时返回 `None`。
+    /// 该账号最近一次同步五星统计的时间（毫秒时间戳）；从未同步过时返回 `None`。
+    pub fn last_five_stars_synced_at(&self, game: Game, uid: &str) -> Result<Option<i64>, DbError> {
+        let synced_at = self.conn.query_row(
+            "SELECT MAX(synced_at) FROM gacha_five_star_meta WHERE game = ?1 AND uid = ?2",
+            params![game.as_str(), uid],
+            |row| row.get(0),
+        )?;
+        Ok(synced_at)
+    }
+
+    /// 最近一次同步某款游戏抽卡记录的账号，不论是哪种数据；从未同步过时返回 `None`。
     pub fn last_gacha_uid(&self, game: Game) -> Result<Option<String>, DbError> {
         let uid = self
             .conn
             .query_row(
-                "SELECT uid FROM gacha_sync_meta WHERE game = ?1 ORDER BY synced_at DESC LIMIT 1",
+                "SELECT uid FROM (
+                     SELECT uid, synced_at FROM gacha_sync_meta WHERE game = ?1
+                     UNION ALL
+                     SELECT uid, synced_at FROM gacha_five_star_meta WHERE game = ?1
+                 ) ORDER BY synced_at DESC LIMIT 1",
                 [game.as_str()],
                 |row| row.get(0),
             )
@@ -798,7 +959,10 @@ mod tests {
         let mut db = Database::open(&path).unwrap();
         db.record(snapshot.clone()).unwrap();
         db.conn
-            .execute_batch("DROP TABLE gacha_records; DROP TABLE gacha_sync_meta;")
+            .execute_batch(
+                "DROP TABLE gacha_records; DROP TABLE gacha_sync_meta;
+                 DROP TABLE gacha_five_star_records; DROP TABLE gacha_five_star_meta;",
+            )
             .unwrap();
         drop(db);
 
@@ -807,10 +971,147 @@ mod tests {
         let records = [gacha("1", "301", "甲")];
         let added = db.upsert_gacha_records(Game::Genshin, UID, 1, &records);
         assert_eq!(added.unwrap(), 1);
+        let entries = [five_star("1", "11", 70)];
+        let added = db.upsert_five_stars(Game::StarRail, UID, 1, &[pity("11", 3)], &entries);
+        assert_eq!(added.unwrap(), 1);
         assert_eq!(
             db.latest_snapshot(Game::StarRail, UID).unwrap(),
             Some(snapshot)
         );
+    }
+
+    fn five_star(id: &str, pool_key: &str, pity: u32) -> GachaFiveStarEntry {
+        GachaFiveStarEntry {
+            id: id.to_owned(),
+            pool_key: pool_key.to_owned(),
+            name: "流萤".to_owned(),
+            item_type: "角色".to_owned(),
+            pity,
+            is_up: pity.is_multiple_of(2),
+        }
+    }
+
+    fn pity(pool_key: &str, current_pity: u32) -> GachaPoolPity {
+        GachaPoolPity {
+            pool_key: pool_key.to_owned(),
+            current_pity,
+        }
+    }
+
+    #[test]
+    fn five_stars_are_deduplicated_while_the_pity_is_always_updated() {
+        const GAME: Game = Game::StarRail;
+        let mut db = memory();
+        assert_eq!(db.last_five_stars_synced_at(GAME, UID).unwrap(), None);
+        assert!(db.latest_five_star_ids(GAME).unwrap().is_empty());
+
+        // 不同卡池的流水号可以相同，途中位数会变化。
+        let first = [
+            five_star("1000", "11", 80),
+            five_star("999", "11", 71),
+            five_star("999", "12", 66),
+        ];
+        let pities = [pity("11", 30), pity("12", 0), pity("1", 5)];
+        let added = db.upsert_five_stars(GAME, UID, 1, &pities, &first).unwrap();
+        assert_eq!(added, 3);
+        let latest = |db: &Database| {
+            let mut accounts = db.latest_five_star_ids(GAME).unwrap();
+            let mut ids: Vec<_> = accounts.remove(UID).unwrap().into_iter().collect();
+            ids.sort();
+            ids
+        };
+        let pair = |key: &str, id: &str| (key.to_owned(), id.to_owned());
+        assert_eq!(latest(&db), [pair("11", "1000"), pair("12", "999")]);
+
+        // 重复的五星不计入新增，也不覆盖已有的内容。
+        let second = [five_star("1001", "11", 45), five_star("1000", "11", 1)];
+        let pities = [pity("11", 0), pity("12", 9), pity("1", 5)];
+        let added = db
+            .upsert_five_stars(GAME, UID, 2, &pities, &second)
+            .unwrap();
+        assert_eq!(added, 1);
+        let (saved_pities, entries) = db.five_stars(GAME, UID).unwrap();
+        assert_eq!(
+            entries,
+            [
+                five_star("999", "11", 71),
+                five_star("999", "12", 66),
+                five_star("1000", "11", 80),
+                five_star("1001", "11", 45),
+            ],
+            "由旧到新，读回的内容与写入前一致"
+        );
+        for pity in &pities {
+            assert!(saved_pities.contains(pity), "{saved_pities:?}");
+        }
+        assert_eq!(saved_pities.len(), 3);
+
+        // 没有新的五星也算一次同步。
+        assert_eq!(db.upsert_five_stars(GAME, UID, 3, &pities, &[]).unwrap(), 0);
+        assert_eq!(db.last_five_stars_synced_at(GAME, UID).unwrap(), Some(3));
+    }
+
+    #[test]
+    fn the_most_recently_synced_gacha_data_is_shown_without_touching_the_other() {
+        const GAME: Game = Game::StarRail;
+        let mut db = memory();
+        assert_eq!(db.latest_gacha_data(GAME, UID).unwrap(), None);
+
+        // 最新的一抽通常晚于最新的五星，因此两者的截止点不能混用。
+        let records = [GachaRecord {
+            game: GAME,
+            ..gacha("2000", "11", "杂物")
+        }];
+        let entries = [five_star("1000", "11", 80)];
+        let pities = [pity("11", 30)];
+        let as_records = GachaData::Records(records.to_vec());
+        let as_five_stars = GachaData::FiveStars {
+            pities: pities.to_vec(),
+            entries: entries.to_vec(),
+        };
+        let latest = |db: &Database| db.latest_gacha_data(GAME, UID).unwrap().unwrap();
+
+        db.upsert_gacha_records(GAME, UID, 1, &records).unwrap();
+        assert_eq!(latest(&db), (1, as_records.clone()));
+        db.upsert_five_stars(GAME, UID, 2, &pities, &entries)
+            .unwrap();
+        assert_eq!(latest(&db), (2, as_five_stars.clone()));
+        assert_eq!(db.gacha_records(GAME, UID).unwrap().len(), 1, "仍然保留");
+        assert_eq!(db.latest_gacha_ids(GAME).unwrap()[UID]["11"], "2000");
+        assert_eq!(db.latest_five_star_ids(GAME).unwrap()[UID]["11"], "1000");
+
+        // 没有新内容的同步同样会切换展示的数据。
+        db.upsert_gacha_records(GAME, UID, 3, &[]).unwrap();
+        assert_eq!(latest(&db), (3, as_records));
+        db.upsert_five_stars(GAME, UID, 4, &pities, &[]).unwrap();
+        assert_eq!(latest(&db), (4, as_five_stars));
+    }
+
+    #[test]
+    fn five_stars_are_isolated_by_game_and_account() {
+        const OTHER: &str = "100000002";
+        let mut db = memory();
+        let entries = [five_star("1", "11", 70)];
+        db.upsert_gacha_records(Game::StarRail, UID, 5, &[])
+            .unwrap();
+        for (game, uid, synced_at) in [(Game::StarRail, OTHER, 9), (Game::Genshin, UID, 1)] {
+            let added = db.upsert_five_stars(game, uid, synced_at, &[pity("11", 1)], &entries);
+            assert_eq!(added.unwrap(), 1);
+        }
+        assert_eq!(
+            db.five_stars(Game::StarRail, UID).unwrap(),
+            (vec![], vec![])
+        );
+        assert_eq!(db.latest_five_star_ids(Game::StarRail).unwrap().len(), 1);
+        let (_, data) = db.latest_gacha_data(Game::StarRail, UID).unwrap().unwrap();
+        assert_eq!(data, GachaData::Records(vec![]));
+
+        // 最近同步的账号同时考虑两种数据。
+        let last_uid = |db: &Database| db.last_gacha_uid(Game::StarRail).unwrap();
+        assert_eq!(last_uid(&db).as_deref(), Some(OTHER));
+        db.upsert_gacha_records(Game::StarRail, UID, 10, &[])
+            .unwrap();
+        assert_eq!(last_uid(&db).as_deref(), Some(UID));
     }
 
     #[test]

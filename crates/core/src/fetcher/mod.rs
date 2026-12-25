@@ -8,6 +8,7 @@ mod gacha;
 mod genshin;
 mod roles;
 mod starrail;
+mod starrail_gacha_act;
 
 use serde_json::Value;
 
@@ -19,6 +20,7 @@ pub use gacha::{FetchedGacha, fetch_gacha_logs};
 pub use genshin::GenshinRaw;
 pub use roles::{GENSHIN_BIZ, GameRole, STARRAIL_BIZ, game_biz};
 pub use starrail::StarRailRaw;
+pub use starrail_gacha_act::{FetchedFiveStars, fetch_starrail_five_star_summaries};
 
 /// 国服区服渠道。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -3,12 +3,12 @@
 use std::{collections::BTreeMap, env, fs, path::PathBuf, thread};
 
 use hoyo_box_core::{
-    fetcher::{FetchError, FetchedGacha},
+    fetcher::{FetchError, FetchedFiveStars, FetchedGacha},
     models::{
-        AccountSnapshot, BuildDetail, Character, Equip, EquipSet, GachaRecord, GachaSource, Game,
-        GenshinBuild, Stat, Talent, WeaponInfo,
+        AccountSnapshot, BuildDetail, Character, Equip, EquipSet, GachaCutoffs, GachaFiveStarEntry,
+        GachaPoolPity, GachaRecord, GachaSource, Game, GenshinBuild, Stat, Talent, WeaponInfo,
     },
-    sync::SyncError,
+    sync::{GachaFetch, SyncError},
 };
 use serde_json::{Value, json};
 use tauri::{
@@ -523,9 +523,10 @@ fn fetched(
     source: GachaSource,
     uid: Option<&str>,
     records: Vec<GachaRecord>,
-) -> Result<(GachaSource, FetchedGacha), SyncError> {
+) -> Result<GachaFetch, SyncError> {
     let uid = uid.map(str::to_owned);
-    Ok((source, FetchedGacha { uid, records }))
+    let fetched = FetchedGacha { uid, records };
+    Ok(GachaFetch::Records { source, fetched })
 }
 
 #[tokio::test]
@@ -543,8 +544,8 @@ async fn synced_gacha_records_are_summarized_with_local_avatars() {
     app.state()
         .with_db(|db| db.record(snapshot(UID, 1000, 2)))
         .unwrap();
-    let report = gacha::sync(app.state(), Game::Genshin, false, |latest_ids| async move {
-        assert!(latest_ids.is_empty(), "首次同步拉取全部记录");
+    let report = gacha::sync(app.state(), Game::Genshin, false, |cutoffs| async move {
+        assert_eq!(cutoffs, GachaCutoffs::default(), "首次同步拉取全部记录");
         let records = gacha_records(&[
             (1, "杂物", "3"),
             (2, "刻晴", "5"),
@@ -623,8 +624,8 @@ async fn gacha_sync_is_incremental_and_failures_do_not_start_the_cooldown() {
     assert_eq!(overview["cooldown_secs"], 0);
     assert_eq!(overview["last_synced_at"], 1);
 
-    let report = gacha::sync(app.state(), Game::Genshin, false, |latest_ids| async move {
-        assert_eq!(latest_ids[UID]["301"], "2");
+    let report = gacha::sync(app.state(), Game::Genshin, false, |cutoffs| async move {
+        assert_eq!(cutoffs.records[UID]["301"], "2");
         let records = gacha_records(&[(3, "杂物", "3")]);
         fetched(GachaSource::Stoken, Some(UID), records)
     })
@@ -643,8 +644,8 @@ async fn full_sync_backfills_older_records_without_duplicates() {
         .with_db(|db| db.upsert_gacha_records(Game::Genshin, UID, 1, &saved))
         .unwrap();
 
-    let report = gacha::sync(app.state(), Game::Genshin, true, |latest_ids| async move {
-        assert!(latest_ids.is_empty(), "不应有截止点");
+    let report = gacha::sync(app.state(), Game::Genshin, true, |cutoffs| async move {
+        assert_eq!(cutoffs, GachaCutoffs::default(), "不应有截止点");
         let records = gacha_records(&[
             (3, "杂物", "3"),
             (4, "刻晴", "5"),
@@ -802,6 +803,289 @@ async fn gacha_records_stay_available_after_logout() {
             !output.contains("SECRET") && !output.contains("authkey"),
             "{output}"
         );
+    }
+}
+
+fn five_star(id: u32, pool_key: &str, name: &str, pity: u32, is_up: bool) -> GachaFiveStarEntry {
+    GachaFiveStarEntry {
+        id: id.to_string(),
+        pool_key: pool_key.to_owned(),
+        name: name.to_owned(),
+        item_type: "角色".to_owned(),
+        pity,
+        is_up,
+    }
+}
+
+/// 米游社统计的五星，`pity` 是角色活动跃迁已垫的抽数。
+fn five_stars(pity: u32, entries: &[GachaFiveStarEntry]) -> FetchedFiveStars {
+    let pities = [("11", pity), ("12", 0), ("1", 7), ("21", 0), ("22", 0)];
+    FetchedFiveStars {
+        uid: UID.to_owned(),
+        pities: pities
+            .map(|(pool_key, current_pity)| GachaPoolPity {
+                pool_key: pool_key.to_owned(),
+                current_pity,
+            })
+            .to_vec(),
+        entries: entries.to_vec(),
+    }
+}
+
+/// 保存五星统计，相当于冷却结束后又同步了一次。
+fn save_five_stars(app: &TestApp, synced_at: i64, fetched: &FetchedFiveStars) {
+    app.state()
+        .with_db(|db| {
+            let FetchedFiveStars {
+                uid,
+                pities,
+                entries,
+            } = fetched;
+            db.upsert_five_stars(Game::StarRail, uid, synced_at, pities, entries)
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn starrail_five_star_summary_is_rendered_like_ordinary_records() {
+    let app = TestApp::new();
+    let starrail = || json!({ "game": "starrail" });
+    // 流萤在本地快照中，布洛妮娅不在。
+    let mut roster = snapshot(UID, 1000, 2);
+    roster.game = Game::StarRail;
+    for character in roster.characters.values_mut() {
+        character.name = "流萤".to_owned();
+    }
+    app.state().with_db(|db| db.record(roster)).unwrap();
+
+    let entries = [
+        five_star(1000, "11", "流萤", 70, true),
+        five_star(999, "11", "布洛妮娅", 80, false),
+        five_star(5, "1", "姬子", 60, false),
+    ];
+    let report = gacha::sync(app.state(), Game::StarRail, false, |cutoffs| async move {
+        assert_eq!(cutoffs, GachaCutoffs::default(), "首次同步拉取全部五星");
+        Ok(GachaFetch::FiveStars(five_stars(23, &entries)))
+    })
+    .await
+    .unwrap();
+    let report = json!(report);
+    assert_eq!(report["source"], "miyoushe");
+    assert_eq!(report["added"], 3, "新增的五星数");
+    assert_eq!(report["total"], 70 + 80 + 23 + 60 + 7, "总抽数");
+
+    let overview = app.ok("get_gacha_summary", starrail());
+    assert_eq!(overview["uid"], UID, "未登录时同样可以查看");
+    assert_eq!(overview["last_synced_at"], report["synced_at"]);
+    assert!((59..=60).contains(&overview["cooldown_secs"].as_u64().unwrap()));
+    let pools = overview["pools"].as_array().unwrap();
+    let keys: Vec<_> = pools.iter().map(|pool| &pool["pool_key"]).collect();
+    assert_eq!(keys, ["11", "12", "1"], "没有抽过的联动跃迁不展示");
+    assert_eq!(
+        pools[0],
+        json!({
+            "pool_key": "11", "name": "角色活动跃迁", "pity_limit": 90,
+            "total_pulls": 173, "current_pity": 23, "five_star_count": 2, "avg_pulls": 75.0,
+            "is_up_pool": true, "win_rate": 0.0,
+            "five_stars": [
+                {
+                    "id": "1000", "name": "流萤", "item_type": "角色", "time": "", "pity": 70,
+                    "is_off_banner": false, "is_guaranteed": true, "character_id": FURINA
+                },
+                {
+                    "id": "999", "name": "布洛妮娅", "item_type": "角色", "time": "", "pity": 80,
+                    "is_off_banner": true, "is_guaranteed": false, "character_id": null
+                }
+            ]
+        })
+    );
+    assert_eq!(pools[2]["win_rate"], Value::Null);
+    assert_eq!(pools[2]["five_stars"][0]["is_off_banner"], false);
+
+    // 两种来源共用冷却，与角色同步及另一款游戏互不影响。
+    for mode in ["auto", "stoken", "cache"] {
+        let args = json!({ "game": "starrail", "mode": mode });
+        assert_eq!(app.error_code("sync_gacha", args), "SYNC_COOLDOWN");
+    }
+    let status = app.ok("get_status", json!({}));
+    assert_eq!(status["starrail"]["cooldown_secs"], 0);
+    let genshin = app.ok("get_gacha_summary", json!({ "game": "genshin" }));
+    assert_eq!(genshin["cooldown_secs"], 0);
+}
+
+/// 两种数据各自增量同步：最新的一抽不能成为五星的截止点，否则会漏掉五星。
+#[tokio::test]
+async fn starrail_five_stars_are_synced_incrementally_with_their_own_cutoffs() {
+    let saved = five_stars(50, &[five_star(100, "11", "流萤", 70, true)]);
+    let records: Vec<_> = gacha_records(&[(900, "杂物", "3")])
+        .into_iter()
+        .map(|record| GachaRecord {
+            pool_key: "11".to_owned(),
+            ..record
+        })
+        .collect();
+    let prepared = || {
+        let app = TestApp::new();
+        save_five_stars(&app, 1, &saved);
+        app.state()
+            .with_db(|db| db.upsert_gacha_records(Game::StarRail, UID, 2, &records))
+            .unwrap();
+        app
+    };
+
+    let app = prepared();
+    let report = gacha::sync(app.state(), Game::StarRail, false, |cutoffs| async move {
+        assert_eq!(cutoffs.five_stars[UID]["11"], "100");
+        assert_eq!(cutoffs.records[UID]["11"], "900");
+        let entries = [five_star(200, "11", "黄泉", 55, true)];
+        Ok(GachaFetch::FiveStars(five_stars(0, &entries)))
+    })
+    .await
+    .unwrap();
+    let report = json!(report);
+    assert_eq!(report["added"], 1);
+    assert_eq!(report["total"], 70 + 55 + 7, "包括以前同步的五星");
+
+    // 没有新的五星时，已垫的抽数仍然更新。
+    save_five_stars(&app, i64::MAX, &five_stars(12, &[]));
+    let overview = app.ok("get_gacha_summary", json!({ "game": "starrail" }));
+    assert_eq!(overview["pools"][0]["current_pity"], 12);
+    assert_eq!(overview["pools"][0]["five_star_count"], 2);
+
+    let app = prepared();
+    let report = gacha::sync(app.state(), Game::StarRail, true, |cutoffs| async move {
+        assert_eq!(cutoffs, GachaCutoffs::default(), "补全历史时不应有截止点");
+        let entries = [
+            five_star(100, "11", "改名", 1, false),
+            five_star(50, "11", "布洛妮娅", 80, false),
+        ];
+        Ok(GachaFetch::FiveStars(five_stars(50, &entries)))
+    })
+    .await
+    .unwrap();
+    assert_eq!(json!(report)["added"], 1);
+    let overview = app.ok("get_gacha_summary", json!({ "game": "starrail" }));
+    let pulls = &overview["pools"][0]["five_stars"];
+    assert_eq!(pulls[0]["name"], "流萤", "已有的五星保持不变");
+    assert_eq!(pulls[0]["is_guaranteed"], true, "补上更早的五星后随之更正");
+}
+
+/// 展示最近同步的一种数据，另一种原样保留，不会混在一起统计。
+#[tokio::test]
+async fn starrail_shows_the_latest_source_and_keeps_the_other() {
+    let app = TestApp::new();
+    let summary = || {
+        let overview = app.ok("get_gacha_summary", json!({ "game": "starrail" }));
+        let pool = overview["pools"][0].clone();
+        (
+            pool["total_pulls"].as_u64().unwrap(),
+            pool["five_stars"][0]["name"].clone(),
+            overview["last_synced_at"].as_i64().unwrap(),
+        )
+    };
+    let entries = [five_star(100, "11", "流萤", 70, true)];
+    save_five_stars(&app, 1, &five_stars(23, &entries));
+    assert_eq!(summary(), (93, json!("流萤"), 1));
+
+    // 米游社不可用、改读游戏缓存成功：保存为逐条的记录。
+    let report = gacha::sync(app.state(), Game::StarRail, false, |_| async {
+        let records = gacha_records(&[(1, "杂物", "3"), (2, "黄泉", "5")]);
+        let records = records.into_iter().map(|record| GachaRecord {
+            game: Game::StarRail,
+            gacha_type: "11".to_owned(),
+            pool_key: "11".to_owned(),
+            ..record
+        });
+        fetched(GachaSource::Cache, Some(UID), records.collect())
+    })
+    .await
+    .unwrap();
+    let report = json!(report);
+    assert_eq!(report["source"], "cache");
+    assert_eq!((&report["added"], &report["total"]), (&json!(2), &json!(2)));
+    let synced_at = report["synced_at"].as_i64().unwrap();
+    assert_eq!(summary(), (2, json!("黄泉"), synced_at));
+
+    save_five_stars(&app, synced_at + 1, &five_stars(24, &[]));
+    assert_eq!(summary(), (94, json!("流萤"), synced_at + 1));
+    let (records, five_stars) = app
+        .state()
+        .with_db(|db| {
+            Ok::<_, hoyo_box_core::db::DbError>((
+                db.gacha_records(Game::StarRail, UID)?.len(),
+                db.five_stars(Game::StarRail, UID)?.1.len(),
+            ))
+        })
+        .unwrap();
+    assert_eq!((records, five_stars), (2, 1), "两种数据都没有丢失");
+}
+
+/// 登录凭证不可用时改读游戏缓存；缓存同样不可用时说明两方面的原因。以下情况都在联网之前返回。
+#[test]
+fn starrail_falls_back_to_the_game_cache_without_leaking_credentials() {
+    let failure = |app: &TestApp, mode: &str| {
+        let args = json!({ "game": "starrail", "mode": mode });
+        let err = app.invoke("sync_gacha", args).unwrap_err();
+        for secret in ["SECRET", "game-logs", UID] {
+            assert!(!err.to_string().contains(secret), "{err}");
+        }
+        let code = err["code"].as_str().unwrap().to_owned();
+        (code, err["message"].as_str().unwrap().to_owned())
+    };
+    let no_cache = "没有找到星穹铁道的游戏缓存";
+
+    // 没有登录，以及登录的账号没有绑定星铁角色。
+    for (app, code, reason) in [
+        (TestApp::new(), "NOT_LOGGED_IN", "尚未扫码登录"),
+        (
+            TestApp::new().log_in(),
+            "NO_GAME_ROLE",
+            "没有绑定这个游戏角色",
+        ),
+    ] {
+        assert_eq!(failure(&app, "stoken").0, code);
+        let (code, message) = failure(&app, "auto");
+        assert_eq!(code, "GAME_CACHE_NOT_FOUND");
+        assert!(message.contains(reason), "{message}");
+        assert!(message.contains(no_cache), "{message}");
+        assert!(failure(&app, "cache").1.starts_with(no_cache));
+    }
+
+    // `.env` 中的 Cookie 不完整。它没有 stoken，但问题只在于缺少 cookie_token。
+    let app = TestApp::new();
+    let env = format!("MYS_COOKIE='account_id=1; other=SECRET-value'\nSTARRAIL_UID={UID}");
+    fs::write(app.root.join(".env"), env).unwrap();
+    assert_eq!(failure(&app, "stoken").0, "INVALID_COOKIE");
+    let (code, message) = failure(&app, "auto");
+    assert_eq!(code, "INVALID_COOKIE", "补全 Cookie 就能解决");
+    assert!(message.contains(no_cache), "{message}");
+
+    // 失败不会进入冷却，也不会留下任何数据。
+    let overview = app.ok("get_gacha_summary", json!({ "game": "starrail" }));
+    assert_eq!(overview["cooldown_secs"], 0);
+    assert_eq!(overview["last_synced_at"], Value::Null);
+}
+
+#[tokio::test]
+async fn five_star_summary_stays_available_after_logout() {
+    let app = TestApp::new().log_in();
+    let entries = [five_star(1, "11", "流萤", 70, true)];
+    let report = gacha::sync(app.state(), Game::StarRail, false, |_| async move {
+        Ok(GachaFetch::FiveStars(five_stars(3, &entries)))
+    })
+    .await
+    .unwrap();
+    let before = app.ok("get_gacha_summary", json!({ "game": "starrail" }));
+    app.ok("logout", json!({}));
+    let after = app.ok("get_gacha_summary", json!({ "game": "starrail" }));
+    assert_eq!(after["uid"], UID);
+    assert_eq!(after["pools"], before["pools"]);
+    assert_eq!(after["pools"][0]["total_pulls"], 73);
+    for output in [json!(report), before, after] {
+        let output = output.to_string();
+        for secret in ["SECRET", "e_hkrpg_token", "cookie"] {
+            assert!(!output.contains(secret), "{output}");
+        }
     }
 }
 

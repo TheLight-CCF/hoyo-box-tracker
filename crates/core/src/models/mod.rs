@@ -15,8 +15,9 @@ use serde::{Deserialize, Serialize};
 pub use build::{BuildDetail, Equip, EquipSet, GenshinBuild, StarRailBuild, Stat, Talent};
 pub use event::{DiffEvent, EventType};
 pub use gacha::{
-    FiveStarPull, GachaAuthKey, GachaOverview, GachaPoolSummary, GachaRecord, GachaSource,
-    GachaSyncMode, LatestGachaIds, gacha_id_order,
+    FiveStarPull, GachaAuthKey, GachaCutoffs, GachaData, GachaFiveStarEntry, GachaOverview,
+    GachaPoolPity, GachaPoolSummary, GachaRecord, GachaSource, GachaSyncMode, LatestGachaIds,
+    gacha_id_order,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

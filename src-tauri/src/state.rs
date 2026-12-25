@@ -10,9 +10,8 @@ use hoyo_box_core::{
     avatars::{AvatarCache, DEFAULT_AVATAR_DIR},
     config::{AuthStatus, ConfigError},
     db::{DEFAULT_DB_PATH, Database, DbError},
-    fetcher::FetchedGacha,
-    models::{AccountSnapshot, GachaSource, GachaSyncMode, Game, LatestGachaIds},
-    sync::{SyncError, fetch_gacha, fetch_snapshot},
+    models::{AccountSnapshot, GachaCutoffs, GachaSyncMode, Game},
+    sync::{GachaFetch, SyncError, fetch_gacha, fetch_snapshot},
 };
 
 use crate::{cooldown::CooldownLock, error::CommandResult};
@@ -68,18 +67,10 @@ impl AppState {
         &self,
         game: Game,
         mode: GachaSyncMode,
-        latest_ids: LatestGachaIds,
-    ) -> Result<(GachaSource, FetchedGacha), SyncError> {
+        cutoffs: GachaCutoffs,
+    ) -> Result<GachaFetch, SyncError> {
         let log_root = self.game_log_root.as_deref();
-        fetch_gacha(
-            &self.auth,
-            &self.env_file,
-            log_root,
-            game,
-            mode,
-            &latest_ids,
-        )
-        .await
+        fetch_gacha(&self.auth, &self.env_file, log_root, game, mode, &cutoffs).await
     }
 
     pub fn with_db<T, E: From<DbError>>(

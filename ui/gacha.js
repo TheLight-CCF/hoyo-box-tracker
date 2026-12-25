@@ -85,10 +85,8 @@ export function createGacha(game, session) {
     renderSyncButtons();
     const { name } = GAMES[game];
     try {
-      const { source, added, total } = await syncGacha(game, mode, full);
-      const done = source === "cache" ? "已从游戏缓存同步" : "已同步";
-      const result = added > 0 ? `新增 ${added} 条` : "没有新的记录";
-      toast(`${name}抽卡记录${done}，${result}，共 ${total} 条`);
+      const report = await syncGacha(game, mode, full);
+      toast(`${name}抽卡记录${describeReport(report)}`);
     } catch (err) {
       const canLogIn =
         session.canFixByLogin(err.code) ||
@@ -159,6 +157,17 @@ export function createGacha(game, session) {
   return { element: h("div", { class: "view" }, toolbar, pane), load };
 }
 
+/** 米游社只提供五星，因此新增的以五星计、总数以抽数计；其他来源是逐条的记录，都以条计。 */
+function describeReport({ source, added, total }) {
+  if (source === "miyoushe") {
+    const result = added > 0 ? `新增 ${added} 个五星` : "没有新的五星";
+    return `已从米游社同步，${result}，共 ${total} 抽`;
+  }
+  const done = source === "cache" ? "已从游戏缓存同步" : "已同步";
+  const result = added > 0 ? `新增 ${added} 条` : "没有新的记录";
+  return `${done}，${result}，共 ${total} 条`;
+}
+
 function stats(pool) {
   const { avg_pulls: average, win_rate: winRate } = pool;
   const metric = (name, value, unit) =>
@@ -218,9 +227,10 @@ function pityBar(pity, limit, count, name) {
   );
 }
 
+/** 悬停时的说明。有的来源没有抽取时间，常驻池也没有大小保底；两者都没有时返回 null，不显示提示。 */
 function describePull({ time, is_guaranteed, is_off_banner }, { is_up_pool }) {
   let result = null;
   if (is_guaranteed) result = "大保底";
   else if (is_up_pool) result = is_off_banner ? "小保底，歪了" : "小保底，没有歪";
-  return [time, result].filter(Boolean).join("\n");
+  return [time, result].filter(Boolean).join("\n") || null;
 }

@@ -16,7 +16,7 @@ use crate::{
 
 const PAGE_SIZE: &str = "20";
 /// 相邻两次请求的间隔。过快会返回 -110（visit too frequently）。
-const PAGE_INTERVAL: Duration = Duration::from_millis(350);
+pub(super) const PAGE_INTERVAL: Duration = Duration::from_millis(350);
 
 /// 须依次查询的卡池：`gacha_type` 与接口地址。
 type Source<'a> = (&'a str, &'a str);
@@ -192,23 +192,9 @@ fn parse_record(
     game: Game,
     pool_key: &str,
 ) -> Result<GachaRecord, FetchError> {
-    let text = |key: &str| match item.get(key) {
-        Some(Value::String(value)) => value.clone(),
-        Some(Value::Number(value)) => value.to_string(),
-        _ => String::new(),
-    };
-    let required = |key: &str| {
-        Some(text(key))
-            .filter(|value| !value.is_empty())
-            .ok_or_else(|| FetchError::InvalidResponse(format!("抽卡记录缺少 {key}")))
-    };
-
-    let id = required("id")?;
-    if !id.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(FetchError::InvalidResponse(
-            "抽卡记录的流水号不是数字".to_owned(),
-        ));
-    }
+    let id = record_id(item)?;
+    let text = |key| text(item, key);
+    let required = |key| required_text(item, key);
     let uid = match &authkey.uid {
         // 凭证是为这个角色换取的，返回的只能是它的记录。
         Some(uid) if text("uid").is_empty() || text("uid") == *uid => uid.clone(),
@@ -232,6 +218,37 @@ fn parse_record(
         rank_type: required("rank_type")?,
         time: text("time"),
     })
+}
+
+/// 读取字符串，数字会转成字符串；缺失或类型不符时为空。
+pub(super) fn text(item: &Value, key: &str) -> String {
+    match item.get(key) {
+        Some(Value::String(value)) => value.clone(),
+        Some(Value::Number(value)) => value.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// 读取不能为空的字符串。
+pub(super) fn required_text(item: &Value, key: &str) -> Result<String, FetchError> {
+    Some(text(item, key))
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| missing_field(key))
+}
+
+pub(super) fn missing_field(key: &str) -> FetchError {
+    FetchError::InvalidResponse(format!("抽卡记录缺少 {key}"))
+}
+
+/// 读取流水号。它决定先后顺序，因此必须是数字。
+pub(super) fn record_id(item: &Value) -> Result<String, FetchError> {
+    let id = required_text(item, "id")?;
+    if !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(FetchError::InvalidResponse(
+            "抽卡记录的流水号不是数字".to_owned(),
+        ));
+    }
+    Ok(id)
 }
 
 #[cfg(test)]
