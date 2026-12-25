@@ -1,70 +1,151 @@
 /* 窗口框架：导航栏、命令栏、工作区，以及浮层 */
 
+:root {
+  --rail-width: 172px;
+}
+
 body {
   display: grid;
-  grid: "rail bar" 48px "rail main" minmax(0, 1fr) / 68px minmax(0, 1fr);
+  grid: "rail bar" 48px "rail main" minmax(0, 1fr) / var(--rail-width) minmax(0, 1fr);
   height: 100vh;
   overflow: hidden;
 }
 
-/* —— 导航栏 —— */
+/* —— 导航栏：游戏 → 视图的两级树 —— */
 
 .rail {
   grid-area: rail;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 8px 6px;
+  gap: 4px;
+  padding: 8px;
   border-right: 1px solid var(--line);
   background: var(--surface-0);
 
-  > div {
-    display: grid;
-    gap: 2px;
-  }
-
-  hr {
-    margin: 0 8px;
-    border: 0;
-    border-top: 1px solid var(--line);
-  }
-
-  .rail-end {
-    margin-top: auto;
-  }
-
   button {
-    display: grid;
-    justify-items: center;
-    gap: 3px;
-    padding: 8px 0 6px;
-    border-radius: 7px;
-    color: var(--text-3);
-    font-size: 11px;
-    line-height: 16px;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    width: 100%;
+    height: 32px;
+    padding: 0 8px;
+    border-radius: 6px;
+    color: var(--text-2);
+    white-space: nowrap;
     transition:
       color 120ms,
       background-color 120ms;
-
-    .icon {
-      width: 20px;
-      height: 20px;
-    }
 
     &:hover {
       color: var(--text);
       background: var(--surface-2);
     }
 
-    &[aria-pressed="true"] {
-      color: var(--text);
-      background: var(--surface-3);
+    /* 展开动画需要裁剪子项，焦点框画在按钮以内才不会被切掉 */
+    &:focus-visible {
+      outline-offset: -2px;
+    }
+  }
+
+  .nav-game {
+    height: 38px;
+    padding-left: 10px;
+    font-weight: 600;
+
+    .icon:first-child {
+      width: 18px;
+      height: 18px;
     }
 
-    &[data-game-switch][aria-pressed="true"] {
+    .chevron {
+      width: 14px;
+      height: 14px;
+      margin-left: auto;
+      color: var(--text-3);
+      transition: rotate 200ms ease-out;
+    }
+  }
+
+  [data-expanded="true"] {
+    > .nav-game {
       color: var(--accent);
       background: var(--accent-soft);
       box-shadow: inset 2px 0 var(--accent);
+
+      .chevron {
+        color: inherit;
+        rotate: 90deg;
+      }
+    }
+
+    > .nav-children {
+      grid-template-rows: 1fr;
+    }
+  }
+
+  .rail-end {
+    height: 36px;
+    margin-top: auto;
+    padding-left: 10px;
+
+    .icon {
+      width: 18px;
+      height: 18px;
+    }
+  }
+}
+
+.nav-children {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 200ms ease-out;
+
+  > div {
+    position: relative;
+    display: grid;
+    gap: 2px;
+    min-height: 0;
+    overflow: hidden;
+    padding-left: 29px;
+
+    /* 引导线，与上级的图标居中对齐 */
+    &::before {
+      content: "";
+      position: absolute;
+      inset: 4px auto 4px 18px;
+      border-left: 1px solid var(--line-strong);
+    }
+  }
+
+  button {
+    position: relative;
+
+    &:first-child {
+      margin-top: 4px;
+    }
+
+    &:last-child {
+      margin-bottom: 4px;
+    }
+
+    &[aria-current="page"] {
+      color: var(--text);
+      background: var(--surface-3);
+      font-weight: 600;
+
+      .icon {
+        color: var(--accent);
+      }
+
+      /* 引导线上对应当前视图的一段 */
+      &::before {
+        content: "";
+        position: absolute;
+        inset: 6px auto 6px -12px;
+        width: 3px;
+        border-radius: 2px;
+        background: var(--accent);
+      }
     }
   }
 }
@@ -162,8 +243,9 @@ main {
   padding: 9px 12px;
   border-bottom: 1px solid var(--line);
 
+  /* 空间不足时按钮换到下一行，而不是把说明挤成窄窄的一列 */
   > p {
-    flex: 1;
+    flex: 1 1 260px;
     color: var(--text-2);
   }
 }
@@ -208,7 +290,7 @@ main {
 
 .account {
   position: fixed;
-  inset: auto auto 10px 76px;
+  inset: auto auto 10px calc(var(--rail-width) + 8px);
   gap: 10px;
   width: 300px;
   padding: 14px;
@@ -350,7 +432,7 @@ dialog {
 
 .toasts {
   position: fixed;
-  inset: auto 0 16px 68px;
+  inset: auto 0 16px var(--rail-width);
   display: grid;
   justify-items: center;
   pointer-events: none;

@@ -45,6 +45,7 @@
       </symbol>
       <symbol id="icon-previous" viewBox="0 0 24 24"><path d="m14.5 6-6 6 6 6" /></symbol>
       <symbol id="icon-next" viewBox="0 0 24 24"><path d="m9.5 6 6 6-6 6" /></symbol>
+      <symbol id="icon-chevron" viewBox="0 0 24 24"><path d="m9 6.5 5.5 5.5L9 17.5" /></symbol>
       <symbol id="icon-close" viewBox="0 0 24 24"><path d="m6.5 6.5 11 11M17.5 6.5l-11 11" /></symbol>
       <symbol id="icon-copy" viewBox="0 0 24 24">
         <path d="M9 9h10.5v10.5H9zM5 15H4.5V4.5H15V5" />
@@ -58,27 +59,46 @@
       </symbol>
     </svg>
 
-    <nav class="rail">
-      <div role="group" aria-label="游戏">
-        <button data-game-switch="genshin">
+    <!-- 导航树：游戏 → 视图，始终只展开当前的游戏，见 main.js 的 navigate() -->
+    <nav class="rail" aria-label="导航">
+      <section class="nav-branch" data-game-branch="genshin" data-expanded="true">
+        <button class="nav-game" data-game-switch="genshin" aria-expanded="true" aria-controls="nav-genshin">
           <svg class="icon"><use href="#icon-genshin" /></svg>原神
+          <svg class="icon chevron"><use href="#icon-chevron" /></svg>
         </button>
-        <button data-game-switch="starrail">
-          <svg class="icon"><use href="#icon-starrail" /></svg>星铁
+        <div id="nav-genshin" class="nav-children" role="group" aria-label="原神">
+          <div>
+            <button data-game-target="genshin" data-view-switch="box">
+              <svg class="icon"><use href="#icon-box" /></svg>角色
+            </button>
+            <button data-game-target="genshin" data-view-switch="events">
+              <svg class="icon"><use href="#icon-events" /></svg>变更
+            </button>
+            <button data-game-target="genshin" data-view-switch="export">
+              <svg class="icon"><use href="#icon-export" /></svg>AI 导出
+            </button>
+          </div>
+        </div>
+      </section>
+      <section class="nav-branch" data-game-branch="starrail" data-expanded="false">
+        <button class="nav-game" data-game-switch="starrail" aria-expanded="false" aria-controls="nav-starrail">
+          <svg class="icon"><use href="#icon-starrail" /></svg>星穹铁道
+          <svg class="icon chevron"><use href="#icon-chevron" /></svg>
         </button>
-      </div>
-      <hr />
-      <div role="group" aria-label="视图">
-        <button data-view-switch="box">
-          <svg class="icon"><use href="#icon-box" /></svg>角色
-        </button>
-        <button data-view-switch="events">
-          <svg class="icon"><use href="#icon-events" /></svg>变更
-        </button>
-        <button data-view-switch="export">
-          <svg class="icon"><use href="#icon-export" /></svg>AI 导出
-        </button>
-      </div>
+        <div id="nav-starrail" class="nav-children" role="group" aria-label="星穹铁道" inert>
+          <div>
+            <button data-game-target="starrail" data-view-switch="box">
+              <svg class="icon"><use href="#icon-box" /></svg>角色
+            </button>
+            <button data-game-target="starrail" data-view-switch="events">
+              <svg class="icon"><use href="#icon-events" /></svg>变更
+            </button>
+            <button data-game-target="starrail" data-view-switch="export">
+              <svg class="icon"><use href="#icon-export" /></svg>AI 导出
+            </button>
+          </div>
+        </div>
+      </section>
       <button class="rail-end" popovertarget="account">
         <svg class="icon"><use href="#icon-account" /></svg>账号
       </button>

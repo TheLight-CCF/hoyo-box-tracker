@@ -32,17 +32,26 @@ function navigate(target) {
   ({ game, view } = { game, view, ...target });
   localStorage.setItem(LAST_GAME, game);
   document.documentElement.dataset.game = game;
-  for (const button of document.querySelectorAll("[data-game-switch]")) {
-    button.ariaPressed = String(button.dataset.gameSwitch === game);
-  }
-  for (const button of document.querySelectorAll("[data-view-switch]")) {
-    button.ariaPressed = String(button.dataset.viewSwitch === view);
-  }
+  renderNavigation();
   for (const [name, workspace] of Object.entries(workspaces)) {
     workspace.element.hidden = name !== game;
   }
   renderCommandBar();
   return workspaces[game].show(view);
+}
+
+/** 只展开当前游戏的分支；收起的分支设为 inert，Tab 键不会进入其中。 */
+function renderNavigation() {
+  for (const branch of document.querySelectorAll("[data-game-branch]")) {
+    const expanded = branch.dataset.gameBranch === game;
+    branch.dataset.expanded = expanded;
+    branch.querySelector("[data-game-switch]").ariaExpanded = String(expanded);
+    branch.querySelector(".nav-children").inert = !expanded;
+  }
+  for (const button of document.querySelectorAll("[data-view-switch]")) {
+    const { gameTarget, viewSwitch } = button.dataset;
+    button.ariaCurrent = gameTarget === game && viewSwitch === view ? "page" : null;
+  }
 }
 
 function renderCommandBar() {
@@ -264,7 +273,9 @@ for (const button of document.querySelectorAll("[data-game-switch]")) {
   button.addEventListener("click", () => navigate({ game: button.dataset.gameSwitch }));
 }
 for (const button of document.querySelectorAll("[data-view-switch]")) {
-  button.addEventListener("click", () => navigate({ view: button.dataset.viewSwitch }));
+  button.addEventListener("click", () =>
+    navigate({ game: button.dataset.gameTarget, view: button.dataset.viewSwitch }),
+  );
 }
 $("#account").addEventListener("beforetoggle", renderAccount);
 $("#sync").addEventListener("click", () => (isLoggedOut() ? startLogin() : sync(game)));

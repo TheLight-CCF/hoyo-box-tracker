@@ -445,6 +445,7 @@
 /* —— 变更记录 —— */
 
 .timeline {
+  container-type: inline-size;
   padding: 0 6px 16px 16px;
 
   section {
@@ -513,6 +514,13 @@
     grid-column: 3;
     color: var(--text-3);
     font-size: 12px;
+  }
+
+  /* 窗口较窄且打开了详情面板时，对比的两张卡片需要占满整行才放得下词条 */
+  @container (width < 460px) {
+    details {
+      grid-column: 1 / -1;
+    }
   }
 
   summary {
