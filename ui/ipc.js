@@ -1,11 +1,12 @@
 // 后端命令。失败时抛出结构化错误 `{ code, message, retcode, retry_after_secs }`，其中
 // `message` 可以直接展示给用户。
 //
-// 会访问米游社的只有同步与扫码登录，二者都只能由用户点击触发；其余命令只读取本地数据。
+// 会访问米游社的只有同步（角色与抽卡记录）与扫码登录，都只能由用户点击触发；其余命令只读取本地数据。
 
 const { invoke } = window.__TAURI__.core;
 
 export const syncGame = (game) => invoke("sync_game", { game });
+export const syncGacha = (game) => invoke("sync_gacha", { game });
 export const startQrLogin = () => invoke("start_qr_login");
 export const pollQrLogin = (ticket) => invoke("poll_qr_login", { ticket });
 
@@ -15,6 +16,7 @@ export const getCharacterDetail = (game, id) =>
   invoke("get_character_detail", { game, char_id: id });
 export const getAvatar = (game, id) => invoke("get_avatar", { game, char_id: id });
 export const getEvents = (game, limit) => invoke("get_events", { game, limit });
+export const getGachaSummary = (game) => invoke("get_gacha_summary", { game });
 export const exportAiContext = (game) => invoke("export_ai_context", { game });
 export const saveAiContext = (game, defaultName) =>
   invoke("save_ai_context", { game, default_name: defaultName });

@@ -11,7 +11,7 @@ use hoyo_box_core::{
     config::{AuthStatus, ConfigError},
     db::{DEFAULT_DB_PATH, Database, DbError},
     models::{AccountSnapshot, Game},
-    sync::{SyncError, fetch_snapshot},
+    sync::{SyncError, fetch_snapshot, gacha_uid},
 };
 
 use crate::{cooldown::CooldownLock, error::CommandResult};
@@ -19,7 +19,10 @@ use crate::{cooldown::CooldownLock, error::CommandResult};
 pub struct AppState {
     pub auth: MhyAuth,
     pub avatars: AvatarCache,
+    /// 角色同步的冷却。
     pub cooldown: CooldownLock,
+    /// 抽卡记录同步的冷却，与角色同步互不影响。
+    pub gacha_cooldown: CooldownLock,
     env_file: PathBuf,
     db_path: PathBuf,
     /// 首次使用时才打开。这样即使数据库损坏，窗口也能启动并把错误展示给用户。
@@ -36,6 +39,7 @@ impl AppState {
             auth: MhyAuth::new(store)?,
             avatars: AvatarCache::new(root.join(DEFAULT_AVATAR_DIR))?,
             cooldown: CooldownLock::default(),
+            gacha_cooldown: CooldownLock::default(),
             env_file: root.join(".env"),
             db_path: root.join(DEFAULT_DB_PATH),
             db: Mutex::default(),
@@ -50,6 +54,11 @@ impl AppState {
     /// 联网拉取某款游戏的全部角色。调用前须取得 [`CooldownLock::acquire`] 的许可。
     pub async fn fetch(&self, game: Game) -> Result<AccountSnapshot, SyncError> {
         fetch_snapshot(&self.auth, &self.env_file, game).await
+    }
+
+    /// 同步抽卡记录所用的 UID；没有登录或缺少所需的凭证时报错，不联网。
+    pub fn gacha_uid(&self, game: Game) -> Result<String, SyncError> {
+        gacha_uid(&self.auth, &self.env_file, game)
     }
 
     pub fn with_db<T, E: From<DbError>>(
@@ -106,6 +115,19 @@ pub fn local_uid(db: &Database, auth: &AuthStatus, game: Game) -> Result<Option<
         Ok(auth.uid(game).map(str::to_owned))
     } else {
         db.last_synced_uid(game)
+    }
+}
+
+/// 查询本地抽卡记录时对应的 UID，规则与 [`local_uid`] 相同。
+pub fn local_gacha_uid(
+    db: &Database,
+    auth: &AuthStatus,
+    game: Game,
+) -> Result<Option<String>, DbError> {
+    if auth.logged_in {
+        Ok(auth.uid(game).map(str::to_owned))
+    } else {
+        db.last_gacha_uid(game)
     }
 }
 

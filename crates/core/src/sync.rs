@@ -1,8 +1,8 @@
-//! 一次同步的联网部分：读取登录配置、备齐设备指纹、拉取并转换为标准快照。
+//! 一次同步的联网部分：读取登录配置、备齐所需的凭证、拉取并转换为标准快照或抽卡记录。
 //!
 //! 只应在用户手动触发同步时调用。本模块不会重试，也不读写数据库；冷却由调用方负责。
 
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use thiserror::Error;
 
@@ -10,8 +10,8 @@ use crate::{
     auth::{AuthError, MhyAuth},
     config::{AppConfig, ConfigError},
     engine::{convert_genshin, convert_starrail},
-    fetcher::{FetchError, MysClient},
-    models::{AccountSnapshot, Game},
+    fetcher::{FetchError, MysClient, fetch_gacha_logs},
+    models::{AccountSnapshot, GachaRecord, Game},
     now_millis,
 };
 
@@ -74,6 +74,31 @@ pub async fn fetch_snapshot(
     })
 }
 
+/// 同步抽卡记录所用的游戏角色 UID，不联网。
+///
+/// 换取访问凭证需要扫码登录保存的 stoken。`.env` 中的 Cookie 不含它，也不能与已保存的账号混用，
+/// 因此设置了 `MYS_COOKIE` 时视为缺少 stoken。
+pub fn gacha_uid(auth: &MhyAuth, env_file: &Path, game: Game) -> Result<String, SyncError> {
+    let config = AppConfig::load(auth.store(), env_file)?;
+    if !config.account.as_ref().is_some_and(|it| it.has_stoken) {
+        return Err(AuthError::NoStoken.into());
+    }
+    let uid = config.uid(game).ok_or(SyncError::NoGameRole(game))?;
+    Ok(uid.to_owned())
+}
+
+/// 拉取比 `latest_ids` 更新的抽卡记录，见 [`fetch_gacha_logs`]。
+pub async fn fetch_gacha(
+    auth: &MhyAuth,
+    game: Game,
+    uid: &str,
+    latest_ids: &HashMap<String, String>,
+) -> Result<Vec<GachaRecord>, SyncError> {
+    // 今后增加其他凭证来源时，只需要改变这一步。
+    let authkey = auth.gen_gacha_authkey(game, uid).await?;
+    Ok(fetch_gacha_logs(&authkey, game, latest_ids).await?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -99,5 +124,33 @@ mod tests {
         let err = failure(&temp, Game::StarRail).await;
         assert_eq!((err.code(), err.retcode()), ("NO_GAME_ROLE", None));
         assert!(err.to_string().contains("星穹铁道"), "{err}");
+    }
+
+    #[test]
+    fn gacha_requires_the_saved_stoken_and_never_mixes_with_env_cookie() {
+        let temp = TempStore::new();
+        let auth = MhyAuth::new(crate::auth::CredentialStore::new(temp.path())).unwrap();
+        let env_file = temp.path().with_file_name(".env");
+        let uid = |game| gacha_uid(&auth, &env_file, game);
+        let code = |game| uid(game).unwrap_err().code();
+        assert_eq!(code(Game::Genshin), "NOT_LOGGED_IN");
+
+        temp.write_accounts(&[account("1")]);
+        assert_eq!(uid(Game::Genshin).unwrap(), "500000001");
+
+        let mut limited = account("1");
+        limited.game_roles.truncate(2);
+        temp.write_accounts(&[limited.clone()]);
+        assert_eq!(code(Game::StarRail), "NO_GAME_ROLE");
+
+        limited.stoken.clear();
+        temp.write_accounts(&[limited]);
+        assert_eq!(code(Game::Genshin), "NO_STOKEN");
+
+        // 手动指定了 Cookie 时，不能改用已保存账号的 stoken。
+        temp.write_accounts(&[account("1")]);
+        let env = "MYS_COOKIE='ltuid=9; ltoken=x'\nGENSHIN_UID=500000001";
+        std::fs::write(&env_file, env).unwrap();
+        assert_eq!(code(Game::Genshin), "NO_STOKEN");
     }
 }

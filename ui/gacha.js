@@ -1,0 +1,193 @@
+// 抽卡历史：各卡池的保底进度、统计，以及每个五星用了多少抽。
+//
+// 平时只读取本地数据，点击「同步抽卡」才会访问米游社。它的冷却与命令栏的角色同步各自独立。
+
+import { avatar } from "./components.js";
+import { formatTime, h, icon, notice } from "./dom.js";
+import { GAMES, luckLevel } from "./games.js";
+import { getGachaSummary, syncGacha } from "./ipc.js";
+import { toast } from "./toast.js";
+
+/** `session` 提供登录状态与登录操作，见 main.js。 */
+export function createGacha(game, session) {
+  let overview = null;
+  /** 正在查看的卡池，同步或切换视图后保持不变。 */
+  let poolKey = null;
+  let syncing = false;
+  let cooldownEnd = 0;
+  let cooldownTimer;
+
+  const tabs = h("div", { class: "tabs", role: "group", "aria-label": "卡池" });
+  const syncedAt = h("span", { class: "muted" });
+  const syncButton = h("button", { class: "button", onclick: sync }, icon("sync"), h("span"));
+  const toolbar = h("div", { class: "toolbar gacha-toolbar" }, tabs, syncedAt, syncButton);
+  const pane = h("div", { class: "scroll gacha" });
+
+  // —— 同步 ——
+
+  /** 冷却期间每秒刷新一次倒计时，只在本地计时，不会查询后端。 */
+  function renderSyncButton() {
+    clearTimeout(cooldownTimer);
+    const remaining = cooldownEnd - performance.now();
+    const seconds = Math.ceil(remaining / 1000);
+    const loggedOut = session.isLoggedOut();
+    let label = "同步抽卡";
+    if (syncing) label = "同步中";
+    else if (loggedOut) label = "扫码登录";
+    else if (seconds > 0) label = `冷却 ${seconds} 秒`;
+    syncButton.querySelector("span").textContent = label;
+    syncButton.dataset.busy = syncing;
+    syncButton.disabled = syncing || (seconds > 0 && !loggedOut);
+    if (seconds > 0) cooldownTimer = setTimeout(renderSyncButton, remaining % 1000 || 1000);
+  }
+
+  /** 只由用户点击触发。 */
+  async function sync() {
+    if (syncing) return;
+    if (session.isLoggedOut()) {
+      session.logIn();
+      return;
+    }
+    syncing = true;
+    renderSyncButton();
+    const { name } = GAMES[game];
+    try {
+      const { added, total } = await syncGacha(game);
+      const result = added > 0 ? `新增 ${added} 条` : "没有新的记录";
+      toast(`${name}抽卡记录已同步，${result}，共 ${total} 条`);
+    } catch (err) {
+      const action = session.canFixByLogin(err.code) && { label: "扫码登录", run: session.logIn };
+      toast(`${name}抽卡记录同步失败：${err.message}`, { error: true, action });
+    }
+    syncing = false;
+    await load();
+  }
+
+  // —— 展示 ——
+
+  async function load() {
+    try {
+      overview = await getGachaSummary(game);
+    } catch (err) {
+      overview = null;
+      toolbar.hidden = true;
+      pane.replaceChildren(notice("读取抽卡记录失败", err.message));
+      return;
+    }
+    cooldownEnd = performance.now() + overview.cooldown_secs * 1000;
+    toolbar.hidden = false;
+    render();
+  }
+
+  function render() {
+    const { pools, last_synced_at: millis } = overview;
+    const hasRecords = pools.some((pool) => pool.total_pulls > 0);
+    syncedAt.textContent = millis ? `${formatTime(millis)} 同步` : "从未同步";
+    renderSyncButton();
+    tabs.hidden = !hasRecords;
+    if (!hasRecords) {
+      pane.replaceChildren(emptyNotice(millis !== null));
+      return;
+    }
+    const pool = pools.find((pool) => pool.pool_key === poolKey) ?? pools[0];
+    tabs.replaceChildren(...pools.map((it) => tab(it, it === pool)));
+    pane.replaceChildren(stats(pool), pullList(game, pool));
+  }
+
+  function tab({ pool_key: key, name }, selected) {
+    const onclick = () => {
+      poolKey = key;
+      render();
+      pane.scrollTop = 0;
+      // 标签已重新创建，把焦点还给用户刚才操作的那一个。
+      tabs.querySelector('[aria-pressed="true"]').focus();
+    };
+    return h("button", { "aria-pressed": String(selected), onclick }, name);
+  }
+
+  function emptyNotice(synced) {
+    if (session.isLoggedOut()) {
+      return notice(
+        "还没有抽卡记录",
+        "先用米游社 App 扫码登录，再点击「同步抽卡」，就能看到每个五星用了多少抽。",
+        h("button", { class: "button primary", onclick: sync }, "扫码登录"),
+      );
+    }
+    if (synced) {
+      return notice("没有查询到抽卡记录", "游戏只提供近期的记录，抽卡之后也可能要过一段时间才能查到。");
+    }
+    return notice(
+      "还没有抽卡记录",
+      "点击「同步抽卡」，读取游戏保留的全部近期记录。记录较多时需要等待一会儿，之后只会读取新增的部分。",
+      h("button", { class: "button primary", onclick: () => syncButton.click() }, "同步抽卡"),
+    );
+  }
+
+  return { element: h("div", { class: "view" }, toolbar, pane), load };
+}
+
+function stats(pool) {
+  const { avg_pulls: average, win_rate: winRate } = pool;
+  const metric = (name, value, unit) =>
+    h("div", {}, h("dt", {}, name), h("dd", {}, value, unit && h("small", {}, unit)));
+  return h(
+    "dl",
+    { class: "gacha-stats" },
+    metric("总抽数", pool.total_pulls),
+    metric("已垫抽数", pool.current_pity, ` / ${pool.pity_limit}`),
+    metric("五星数", pool.five_star_count),
+    metric("平均出金", average?.toFixed(1) ?? "–", average !== null && " 抽"),
+    pool.is_up_pool && metric("不歪率", winRate?.toFixed(1) ?? "–", winRate !== null && "%"),
+  );
+}
+
+function pullList(game, pool) {
+  const { pity_limit: limit, current_pity: pity } = pool;
+  return h(
+    "ol",
+    { class: "pulls" },
+    h(
+      "li",
+      { title: `再抽 ${limit - pity} 次以内必出五星` },
+      tile("?"),
+      pityBar(pity, limit, `已垫 ${pity} 抽`),
+    ),
+    pool.five_stars.map((pull) =>
+      h(
+        "li",
+        { title: describePull(pull, pool) },
+        pull.character_id === null
+          ? tile([...pull.name][0], 5)
+          : avatar(game, { id: pull.character_id, name: pull.name, rarity: 5 }),
+        pityBar(pull.pity, limit, `${pull.pity}抽`, pull.name),
+        pull.is_off_banner && h("strong", { class: "stamp" }, "歪"),
+      ),
+    ),
+  );
+}
+
+/** 没有头像可用的武器、光锥等，以首字代替。 */
+function tile(text, rarity) {
+  return h("div", { class: "avatar", "data-rarity": rarity, "aria-hidden": "true" }, text);
+}
+
+/** 长度与抽数成正比的进度条，颜色表示运气。 */
+function pityBar(pity, limit, count, name) {
+  const fill = h("i");
+  // 安全策略不允许在 HTML 中写 style 属性，只能通过脚本设置。
+  fill.style.width = `${Math.min(pity / limit, 1) * 100}%`;
+  return h(
+    "div",
+    { class: "pity-bar", "data-luck": luckLevel(pity, limit) },
+    fill,
+    h("b", {}, count),
+    name && h("span", { class: "selectable" }, name),
+  );
+}
+
+function describePull({ time, is_guaranteed, is_off_banner }, { is_up_pool }) {
+  let result = null;
+  if (is_guaranteed) result = "大保底";
+  else if (is_up_pool) result = is_off_banner ? "小保底，歪了" : "小保底，没有歪";
+  return [time, result].filter(Boolean).join("\n");
+}

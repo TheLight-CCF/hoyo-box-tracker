@@ -1,6 +1,7 @@
 //! 暴露给前端的 IPC 命令。这里只解析参数、调用核心库并整理返回值。
 
 mod auth;
+mod gacha;
 mod query;
 mod sync;
 #[cfg(test)]
@@ -31,6 +32,8 @@ pub fn register<R: Runtime>(builder: Builder<R>, state: AppState) -> Builder<R> 
             query::export_ai_context,
             query::save_ai_context,
             query::get_status,
+            gacha::get_gacha_summary,
+            gacha::sync_gacha,
         ])
 }
 

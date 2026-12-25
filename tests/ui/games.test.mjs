@@ -7,6 +7,7 @@ import { test } from "node:test";
 import {
   GAMES,
   activePieces,
+  luckLevel,
   panelStats,
   shortSetName,
   substatTier,
@@ -109,4 +110,11 @@ test("原神的套装简称不超过三个字，且互不重复", () => {
 
 test("套装件数按已激活的效果计算", () => {
   assert.deepEqual([2, 3, 4, 5].map(activePieces), [2, 2, 4, 4]);
+});
+
+test("抽数的颜色按卡池的保底分级", () => {
+  const levels = (limit, pities) => pities.map((pity) => luckLevel(pity, limit));
+  const expected = ["lucky", "lucky", "normal", "normal", "unlucky", "unlucky"];
+  assert.deepEqual(levels(90, [0, 45, 46, 72, 73, 90]), expected);
+  assert.deepEqual(levels(80, [0, 40, 41, 63, 64, 80]), expected);
 });

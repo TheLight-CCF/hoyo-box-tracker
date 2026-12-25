@@ -57,4 +57,14 @@ pub const STARRAIL_AVATAR_INFO_URL: &str =
 pub const GAME_ROLES_URL: &str =
     "https://api-takumi.mihoyo.com/binding/api/getUserGameRolesByCookie";
 
+/// 祈愿记录。以 authkey 验证身份，不需要 Cookie 与 DS。
+pub const GENSHIN_GACHA_LOG_URL: &str =
+    "https://public-operation-hk4e.mihoyo.com/gacha_info/api/getGachaLog";
+/// 跃迁记录，不含联动跃迁。
+pub const STARRAIL_GACHA_LOG_URL: &str =
+    "https://public-operation-hkrpg.mihoyo.com/common/gacha_record/api/getGachaLog";
+/// 联动跃迁（`gacha_type` 为 21、22）的记录，参数与返回格式同上。
+pub const STARRAIL_COLLAB_GACHA_LOG_URL: &str =
+    "https://public-operation-hkrpg.mihoyo.com/common/gacha_record/api/getLdGachaLog";
+
 pub const REQUEST_TIMEOUT_SECS: u64 = 30;

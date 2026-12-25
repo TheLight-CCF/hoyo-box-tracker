@@ -12,9 +12,22 @@ const $ = (selector) => document.querySelector(selector);
 const NAMES = Object.keys(GAMES);
 const LAST_GAME = "last-game";
 /** 重新扫码登录可以解决的错误。 */
-const LOGIN_ERRORS = ["NOT_LOGGED_IN", "LOGIN_EXPIRED", "INVALID_COOKIE", "ACCOUNT_NOT_FOUND"];
+const LOGIN_ERRORS = [
+  "NOT_LOGGED_IN",
+  "LOGIN_EXPIRED",
+  "INVALID_COOKIE",
+  "ACCOUNT_NOT_FOUND",
+  "NO_STOKEN",
+];
 
-const workspaces = Object.fromEntries(NAMES.map((game) => [game, createWorkspace(game)]));
+/** 供各工作区使用的登录状态与操作。 */
+const session = {
+  isLoggedOut: () => isLoggedOut(),
+  logIn: () => startLogin(),
+  canFixByLogin: (code) => LOGIN_ERRORS.includes(code) && !usesEnvCookie(),
+};
+
+const workspaces = Object.fromEntries(NAMES.map((game) => [game, createWorkspace(game, session)]));
 /** 各游戏本地数据所属的 UID。退出登录后仍会展示最近同步过的账号。 */
 const localUids = {};
 /** 各游戏冷却结束的时刻。 */
@@ -77,6 +90,8 @@ function describeSyncTime(name) {
 let cooldownTimer;
 
 const isLoggedOut = () => status?.auth.logged_in === false;
+/** 设置了 .env 中的 Cookie 时没有账号信息，扫码登录也不会生效。 */
+const usesEnvCookie = () => Boolean(status?.auth.logged_in && !status.auth.account);
 
 /** 冷却期间每秒刷新一次倒计时，只在本地计时，不会查询后端。 */
 function renderSyncButtons() {
@@ -192,8 +207,7 @@ function renderAccount() {
     return;
   }
   const { auth, db } = status;
-  // 设置了 .env 中的 Cookie 时没有账号信息，扫码登录也不会生效。
-  const fromEnv = auth.logged_in && !auth.account;
+  const fromEnv = usesEnvCookie();
   const name = fromEnv ? "使用 .env 中的 Cookie" : auth.account?.name || "已登录";
   panel.replaceChildren(
     h("h2", {}, "米游社账号"),

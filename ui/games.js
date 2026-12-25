@@ -136,6 +136,17 @@ export function upgradeCount(game, stat) {
   return Math.max(0, (stat.times ?? 0) - GAMES[game].initialTimes);
 }
 
+/**
+ * 抽到五星所用的抽数是多是少：`lucky`、`normal` 或 `unlucky`。
+ *
+ * `limit` 是卡池的保底抽数。大约从 `unlucky` 的下限开始，每一抽的概率才会逐渐提高。
+ */
+export function luckLevel(pity, limit) {
+  const [lucky, unlucky] = limit > 80 ? [45, 73] : [40, 64];
+  if (pity <= lucky) return "lucky";
+  return pity >= unlucky ? "unlucky" : "normal";
+}
+
 export function isZero(stat) {
   return parseFloat(stat.value) === 0;
 }

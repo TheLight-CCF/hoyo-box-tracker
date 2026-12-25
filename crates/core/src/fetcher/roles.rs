@@ -4,11 +4,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{FetchError, MysClient, constants as c, data_array};
+use crate::models::Game;
 
 /// 原神国服的 `game_biz`。
 pub const GENSHIN_BIZ: &str = "hk4e_cn";
 /// 星穹铁道国服的 `game_biz`。
 pub const STARRAIL_BIZ: &str = "hkrpg_cn";
+
+/// 某款游戏国服的 `game_biz`。
+pub fn game_biz(game: Game) -> &'static str {
+    match game {
+        Game::Genshin => GENSHIN_BIZ,
+        Game::StarRail => STARRAIL_BIZ,
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

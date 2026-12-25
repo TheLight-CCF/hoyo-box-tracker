@@ -9,7 +9,7 @@ use thiserror::Error;
 
 use crate::{
     auth::{AccountView, CredentialStore, MhyAccount, StoreError},
-    fetcher::{GENSHIN_BIZ, GameRole, STARRAIL_BIZ},
+    fetcher::{GENSHIN_BIZ, GameRole, STARRAIL_BIZ, game_biz},
     models::Game,
 };
 
@@ -157,10 +157,7 @@ impl AppConfig {
     /// 同步某款游戏所用的角色。UID 由 `.env` 指定且不属于已保存的账号时，只有 UID 可知。
     fn role(&self, game: Game) -> Option<GameRole> {
         let uid = self.uid(game)?;
-        let game_biz = match game {
-            Game::Genshin => GENSHIN_BIZ,
-            Game::StarRail => STARRAIL_BIZ,
-        };
+        let game_biz = game_biz(game);
         let mut saved = self.account.iter().flat_map(|account| &account.game_roles);
         let role = saved.find(|role| role.game_biz == game_biz && role.game_uid == uid);
         Some(role.cloned().unwrap_or_else(|| GameRole {

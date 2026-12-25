@@ -4,6 +4,7 @@ mod client;
 pub mod constants;
 pub(crate) mod ds;
 mod error;
+mod gacha;
 mod genshin;
 mod roles;
 mod starrail;
@@ -14,8 +15,9 @@ pub use client::MysClient;
 pub(crate) use client::execute;
 pub use error::FetchError;
 pub(crate) use error::serialize_error;
+pub use gacha::fetch_gacha_logs;
 pub use genshin::GenshinRaw;
-pub use roles::{GENSHIN_BIZ, GameRole, STARRAIL_BIZ};
+pub use roles::{GENSHIN_BIZ, GameRole, STARRAIL_BIZ, game_biz};
 pub use starrail::StarRailRaw;
 
 /// 国服区服渠道。

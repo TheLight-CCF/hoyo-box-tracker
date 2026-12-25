@@ -1,4 +1,4 @@
-/* 角色列表、详情面板、变更记录与 AI 导出 */
+/* 角色列表、详情面板、变更记录、抽卡历史与 AI 导出 */
 
 /* —— 角色列表 —— */
 
@@ -553,6 +553,172 @@
       color: var(--text-3);
     }
   }
+}
+
+/* —— 抽卡历史 —— */
+
+.gacha-toolbar {
+  .muted {
+    margin-left: auto;
+  }
+
+  /* 固定宽度，倒计时变化时按钮不会跳动 */
+  .button {
+    width: 108px;
+  }
+
+  .button[data-busy="true"] .icon {
+    animation: spin 900ms linear infinite;
+  }
+}
+
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface-0);
+
+  button {
+    height: 24px;
+    padding: 0 10px;
+    border-radius: 5px;
+    color: var(--text-2);
+    font-size: 12px;
+    white-space: nowrap;
+
+    &:hover {
+      color: var(--text);
+    }
+
+    &[aria-pressed="true"] {
+      color: var(--accent);
+      background: var(--accent-soft);
+    }
+  }
+}
+
+.gacha {
+  padding: 12px 6px 16px 16px;
+
+  > :not(.notice) {
+    max-width: 920px;
+  }
+}
+
+.gacha-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(104px, 1fr));
+  gap: 8px;
+  margin-bottom: 14px;
+
+  div {
+    padding: 7px 12px 6px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--surface-2);
+  }
+
+  dt {
+    color: var(--text-3);
+    font-size: 11px;
+  }
+
+  dd {
+    font-weight: 600;
+    font-size: 19px;
+    line-height: 26px;
+    white-space: nowrap;
+  }
+
+  small {
+    color: var(--text-3);
+    font-weight: 400;
+    font-size: 12px;
+    white-space: pre;
+  }
+}
+
+.pulls {
+  display: grid;
+  gap: 6px;
+  list-style: none;
+
+  /* 最右侧的一列留给「歪」，没有时也保留，使各行的进度条等长 */
+  li {
+    display: grid;
+    grid-template-columns: 36px minmax(0, 1fr) 28px;
+    gap: 10px;
+    align-items: center;
+  }
+
+  .avatar {
+    width: 36px;
+    font-size: 15px;
+  }
+}
+
+.pity-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 28px;
+  padding: 0 10px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--surface-2);
+  white-space: nowrap;
+
+  &[data-luck="lucky"] { --luck: oklch(0.52 0.1 152); }
+  &[data-luck="normal"] { --luck: oklch(0.56 0.1 72); }
+  &[data-luck="unlucky"] { --luck: oklch(0.52 0.14 25); }
+
+  > i {
+    position: absolute;
+    inset: 0 auto 0 0;
+    border-radius: inherit;
+    background:
+      repeating-linear-gradient(
+        -45deg,
+        oklch(1 0 0 / 0.07) 0 6px,
+        transparent 6px 12px
+      ),
+      var(--luck);
+  }
+
+  /* 进度条较短时文字会超出它，深色描边保证在两种底色上都清晰 */
+  > b,
+  > span {
+    position: relative;
+    text-shadow: 0 1px 2px oklch(0 0 0 / 0.5);
+  }
+
+  > b {
+    font-weight: 600;
+  }
+
+  > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+/* 印章 */
+.stamp {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+  color: oklch(0.68 0.19 25);
+  font-weight: 700;
+  font-size: 13px;
+  line-height: 1;
+  rotate: -14deg;
 }
 
 /* —— AI 导出 —— */

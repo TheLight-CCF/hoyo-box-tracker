@@ -1,4 +1,4 @@
-// 一款游戏的工作区：左侧是角色列表、变更记录或 AI 导出，右侧是共用的角色详情。
+// 一款游戏的工作区：左侧是角色列表、变更记录、抽卡历史或 AI 导出，右侧是共用的角色详情。
 //
 // 两款游戏各有一个实例，切换游戏时只切换显隐，因此各自的滚动位置、筛选条件与选中的角色都会
 // 保留。
@@ -6,11 +6,13 @@
 import { createBox } from "./box.js";
 import { h } from "./dom.js";
 import { createExport } from "./export.js";
+import { createGacha } from "./gacha.js";
 import { createInspector } from "./inspector.js";
 import { getBox } from "./ipc.js";
 import { createTimeline } from "./timeline.js";
 
-export function createWorkspace(game) {
+/** `session` 供抽卡历史查询登录状态与发起登录，见 main.js。 */
+export function createWorkspace(game, session) {
   const inspector = createInspector(game, {
     onStep: (delta) => views.box.step(delta),
     onClose: () => views.box.deselect(),
@@ -21,6 +23,7 @@ export function createWorkspace(game) {
       find: (id) => views.box.character(id),
       onSelect: (id) => views.box.select(id),
     }),
+    gacha: createGacha(game, session),
     export: createExport(game),
   };
   const element = h(
@@ -58,7 +61,7 @@ export function createWorkspace(game) {
         views.box.showNotice(errorNotice(err));
       }
       await inspector.refresh(views.box.character);
-      outdated.add("events").add("export");
+      outdated.add("events").add("gacha").add("export");
       await show(current);
       return uid;
     },

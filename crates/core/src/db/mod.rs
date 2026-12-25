@@ -1,8 +1,9 @@
-//! SQLite 持久化：`snapshots` 存完整快照，`diff_events` 存变更事件。
+//! SQLite 持久化：`snapshots` 存完整快照，`diff_events` 存变更事件，`gacha_records` 存抽卡记录。
 //!
-//! 唯一的写入口是 [`Database::record`]：先与最新快照对比，没有变化就不新增记录。
+//! 写入口只有两个：[`Database::record`] 先与最新快照对比，没有变化就不新增记录；
+//! [`Database::upsert_gacha_records`] 忽略已有的抽卡记录。
 
-use std::{fs, io, path::Path};
+use std::{collections::HashMap, fs, io, path::Path};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Serialize, Serializer};
@@ -12,7 +13,7 @@ use thiserror::Error;
 use crate::{
     engine::{carry_over, diff},
     fetcher::serialize_error,
-    models::{AccountSnapshot, DiffEvent, Game},
+    models::{AccountSnapshot, DiffEvent, GachaRecord, Game},
 };
 
 /// 相对于 [`crate::paths::app_root`] 的默认数据库位置。
@@ -40,6 +41,27 @@ CREATE TABLE IF NOT EXISTS diff_events (
     after_json     TEXT    NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_diff_events_snapshot ON diff_events (snapshot_id);
+
+CREATE TABLE IF NOT EXISTS gacha_records (
+    game       TEXT NOT NULL,
+    uid        TEXT NOT NULL,
+    id         TEXT NOT NULL, -- 十进制流水号，按 LENGTH(id), id 排序即为由旧到新
+    gacha_type TEXT NOT NULL,
+    pool_key   TEXT NOT NULL, -- 共用保底的卡池，也是增量拉取的单位
+    item_id    TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    item_type  TEXT NOT NULL,
+    rank_type  TEXT NOT NULL,
+    time       TEXT NOT NULL, -- 服务器当地时间
+    PRIMARY KEY (game, uid, id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS gacha_sync_meta (
+    game      TEXT    NOT NULL,
+    uid       TEXT    NOT NULL,
+    synced_at INTEGER NOT NULL, -- 最近一次同步抽卡记录的时间（毫秒时间戳）
+    PRIMARY KEY (game, uid)
+) WITHOUT ROWID;
 ";
 
 /// 数据库错误，序列化格式与 [`FetchError`](crate::fetcher::FetchError) 相同。
@@ -223,6 +245,121 @@ impl Database {
             })
         })?;
         records.collect()
+    }
+
+    /// 保存一次拉取到的抽卡记录并更新同步时间，返回新增的条数。已有的记录保持不变。
+    ///
+    /// 没有新记录时同样要调用，以更新同步时间。
+    pub fn upsert_gacha_records(
+        &mut self,
+        game: Game,
+        uid: &str,
+        synced_at: i64,
+        records: &[GachaRecord],
+    ) -> Result<usize, DbError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut added = 0;
+        {
+            let mut statement = tx.prepare(
+                "INSERT OR IGNORE INTO gacha_records
+                     (game, uid, id, gacha_type, pool_key, item_id, name, item_type,
+                      rank_type, time)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for record in records {
+                added += statement.execute(params![
+                    game.as_str(),
+                    uid,
+                    record.id,
+                    record.gacha_type,
+                    record.pool_key,
+                    record.item_id,
+                    record.name,
+                    record.item_type,
+                    record.rank_type,
+                    record.time,
+                ])?;
+            }
+        }
+        tx.execute(
+            "INSERT OR REPLACE INTO gacha_sync_meta (game, uid, synced_at) VALUES (?1, ?2, ?3)",
+            params![game.as_str(), uid, synced_at],
+        )?;
+        tx.commit()?;
+        Ok(added)
+    }
+
+    /// 该账号的全部抽卡记录，由旧到新。
+    pub fn gacha_records(&self, game: Game, uid: &str) -> Result<Vec<GachaRecord>, DbError> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, gacha_type, pool_key, item_id, name, item_type, rank_type, time
+             FROM gacha_records
+             WHERE game = ?1 AND uid = ?2
+             ORDER BY LENGTH(id), id",
+        )?;
+        let records = statement.query_map(params![game.as_str(), uid], |row| {
+            Ok(GachaRecord {
+                id: row.get(0)?,
+                game,
+                uid: uid.to_owned(),
+                gacha_type: row.get(1)?,
+                pool_key: row.get(2)?,
+                item_id: row.get(3)?,
+                name: row.get(4)?,
+                item_type: row.get(5)?,
+                rank_type: row.get(6)?,
+                time: row.get(7)?,
+            })
+        })?;
+        Ok(records.collect::<Result<_, _>>()?)
+    }
+
+    /// 该账号各卡池（以 `pool_key` 为键）最新的流水号，用于增量拉取。
+    pub fn latest_gacha_ids(
+        &self,
+        game: Game,
+        uid: &str,
+    ) -> Result<HashMap<String, String>, DbError> {
+        let mut statement = self.conn.prepare(
+            "SELECT pool_key, id FROM (
+                 SELECT pool_key, id, ROW_NUMBER() OVER (
+                     PARTITION BY pool_key ORDER BY LENGTH(id) DESC, id DESC
+                 ) AS position
+                 FROM gacha_records WHERE game = ?1 AND uid = ?2
+             ) WHERE position = 1",
+        )?;
+        let ids = statement.query_map(params![game.as_str(), uid], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(ids.collect::<Result<_, _>>()?)
+    }
+
+    /// 该账号最近一次同步抽卡记录的时间（毫秒时间戳）；从未同步过时返回 `None`。
+    pub fn last_gacha_synced_at(&self, game: Game, uid: &str) -> Result<Option<i64>, DbError> {
+        let synced_at = self
+            .conn
+            .query_row(
+                "SELECT synced_at FROM gacha_sync_meta WHERE game = ?1 AND uid = ?2",
+                params![game.as_str(), uid],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(synced_at)
+    }
+
+    /// 最近一次同步某款游戏抽卡记录的账号；从未同步过时返回 `None`。
+    pub fn last_gacha_uid(&self, game: Game) -> Result<Option<String>, DbError> {
+        let uid = self
+            .conn
+            .query_row(
+                "SELECT uid FROM gacha_sync_meta WHERE game = ?1 ORDER BY synced_at DESC LIMIT 1",
+                [game.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(uid)
     }
 }
 
@@ -549,6 +686,121 @@ mod tests {
         assert_eq!(payload["code"], "DATABASE_CORRUPT");
         assert!(!payload["message"].as_str().unwrap().is_empty());
         assert_eq!(rows(&db), (1, 0));
+    }
+
+    fn gacha(id: &str, pool_key: &str, name: &str) -> GachaRecord {
+        GachaRecord {
+            id: id.to_owned(),
+            game: Game::Genshin,
+            uid: UID.to_owned(),
+            gacha_type: pool_key.replace("301", "400"),
+            pool_key: pool_key.to_owned(),
+            item_id: "1".to_owned(),
+            name: name.to_owned(),
+            item_type: "角色".to_owned(),
+            rank_type: "5".to_owned(),
+            time: "2026-01-02 03:04:05".to_owned(),
+        }
+    }
+
+    #[test]
+    fn gacha_records_are_deduplicated_and_sorted_by_numeric_id() {
+        const GAME: Game = Game::Genshin;
+        let mut db = memory();
+        assert_eq!(db.last_gacha_synced_at(GAME, UID).unwrap(), None);
+        assert!(db.latest_gacha_ids(GAME, UID).unwrap().is_empty());
+
+        let first = [
+            gacha("1000", "301", "甲"),
+            gacha("999", "301", "乙"),
+            gacha("998", "302", "丙"),
+        ];
+        assert_eq!(db.upsert_gacha_records(GAME, UID, 1, &first).unwrap(), 3);
+        let latest = |db: &Database| {
+            let ids = db.latest_gacha_ids(GAME, UID).unwrap();
+            let mut ids: Vec<_> = ids.into_iter().collect();
+            ids.sort();
+            ids
+        };
+        let pair = |key: &str, id: &str| (key.to_owned(), id.to_owned());
+        assert_eq!(latest(&db), [pair("301", "1000"), pair("302", "998")]);
+
+        // 重复的记录不计入新增，也不覆盖已有的内容。
+        let second = [gacha("1001", "301", "丁"), gacha("1000", "301", "改名")];
+        assert_eq!(db.upsert_gacha_records(GAME, UID, 2, &second).unwrap(), 1);
+        assert_eq!(latest(&db), [pair("301", "1001"), pair("302", "998")]);
+        assert_eq!(
+            db.gacha_records(GAME, UID).unwrap(),
+            [
+                gacha("998", "302", "丙"),
+                gacha("999", "301", "乙"),
+                gacha("1000", "301", "甲"),
+                gacha("1001", "301", "丁"),
+            ],
+            "读回的内容与写入前一致"
+        );
+
+        // 没有新记录也算一次同步。
+        assert_eq!(db.last_gacha_synced_at(GAME, UID).unwrap(), Some(2));
+        assert_eq!(db.upsert_gacha_records(GAME, UID, 3, &[]).unwrap(), 0);
+        assert_eq!(db.last_gacha_synced_at(GAME, UID).unwrap(), Some(3));
+    }
+
+    #[test]
+    fn gacha_records_are_isolated_by_game_and_account() {
+        const OTHER: &str = "100000002";
+        let mut db = memory();
+        let records = [gacha("1", "301", "甲")];
+        // 不同账号与游戏的流水号可能相同。
+        for (game, uid, synced_at) in [
+            (Game::Genshin, UID, 5),
+            (Game::Genshin, OTHER, 4),
+            (Game::StarRail, OTHER, 9),
+        ] {
+            let added = db
+                .upsert_gacha_records(game, uid, synced_at, &records)
+                .unwrap();
+            assert_eq!(added, 1);
+        }
+        assert_eq!(db.gacha_records(Game::Genshin, OTHER).unwrap().len(), 1);
+        assert_eq!(
+            db.gacha_records(Game::Genshin, OTHER).unwrap()[0].uid,
+            OTHER
+        );
+        assert!(db.gacha_records(Game::StarRail, UID).unwrap().is_empty());
+        assert!(db.latest_gacha_ids(Game::StarRail, UID).unwrap().is_empty());
+        assert_eq!(db.last_gacha_synced_at(Game::StarRail, UID).unwrap(), None);
+
+        let last_uid = |game| db.last_gacha_uid(game).unwrap();
+        assert_eq!(last_uid(Game::Genshin).as_deref(), Some(UID));
+        assert_eq!(last_uid(Game::StarRail).as_deref(), Some(OTHER));
+        // 抽卡记录与角色快照的同步互不影响。
+        assert_eq!(db.last_synced_uid(Game::Genshin).unwrap(), None);
+        assert_eq!(rows(&db), (0, 0));
+    }
+
+    /// 旧版本创建的数据库没有抽卡记录的表，打开时应当自动补上，并保留原有数据。
+    #[test]
+    fn databases_of_older_versions_gain_the_gacha_tables() {
+        let temp = TempDir::new();
+        let path = temp.0.join("tracker.db");
+        let snapshot = starrail(vec![samples::starrail_entry()], 1);
+        let mut db = Database::open(&path).unwrap();
+        db.record(snapshot.clone()).unwrap();
+        db.conn
+            .execute_batch("DROP TABLE gacha_records; DROP TABLE gacha_sync_meta;")
+            .unwrap();
+        drop(db);
+
+        let mut db = Database::open(&path).unwrap();
+        assert_eq!(db.last_gacha_uid(Game::Genshin).unwrap(), None);
+        let records = [gacha("1", "301", "甲")];
+        let added = db.upsert_gacha_records(Game::Genshin, UID, 1, &records);
+        assert_eq!(added.unwrap(), 1);
+        assert_eq!(
+            db.latest_snapshot(Game::StarRail, UID).unwrap(),
+            Some(snapshot)
+        );
     }
 
     #[test]

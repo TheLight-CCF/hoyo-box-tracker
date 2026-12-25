@@ -6,6 +6,8 @@
 //!
 //! 每次同步前调用 [`MhyAuth::ensure_device_fp`]，设备指纹缺失或过期时会自动补齐，无需重新扫码。
 //!
+//! 登录时保存的 stoken 还可以换取抽卡记录的访问凭证，见 [`MhyAuth::gen_gacha_authkey`]。
+//!
 //! 本模块不会自行启动任何循环或后台任务。Tauri 命令可以直接包装这些方法：
 //! 会话保存在 `tauri::State` 中，返回值均可序列化且不含凭证。
 
@@ -20,7 +22,7 @@ use std::{
 
 use reqwest::{
     Client, Request, RequestBuilder,
-    header::{ACCEPT, CONTENT_TYPE, USER_AGENT},
+    header::{ACCEPT, CONTENT_TYPE, COOKIE, HeaderValue, REFERER, USER_AGENT},
     redirect::Policy,
 };
 use serde::{Serialize, Serializer};
@@ -37,10 +39,11 @@ pub use self::store::{
 use crate::{
     config::AppConfig,
     fetcher::{
-        self, FetchError, MysClient,
-        constants::{APP_VERSION, USER_AGENT_PREFIX},
+        self, FetchError, GameRole, MysClient,
+        constants::{APP_VERSION, USER_AGENT_PREFIX, WEB_REFERER},
         ds,
     },
+    models::{GachaAuthKey, Game},
 };
 
 /// 扫码登录错误，序列化格式与 [`FetchError`] 相同。
@@ -54,6 +57,12 @@ pub enum AuthError {
     DeviceFingerprint(#[source] FetchError),
     #[error("账号不存在，请先扫码登录")]
     AccountNotFound,
+    #[error(
+        "自动同步抽卡记录需要扫码登录的凭证（stoken），请用米游社 App 重新扫码登录；如果在 .env 中设置了 MYS_COOKIE，请先将它清空"
+    )]
+    NoStoken,
+    #[error("已登录的账号中没有这个{0}角色，请重新扫码登录以更新绑定的角色")]
+    RoleNotFound(Game),
 }
 
 impl AuthError {
@@ -63,6 +72,8 @@ impl AuthError {
             Self::Store(err) => err.code(),
             Self::DeviceFingerprint(_) => "DEVICE_FINGERPRINT",
             Self::AccountNotFound => "ACCOUNT_NOT_FOUND",
+            Self::NoStoken => "NO_STOKEN",
+            Self::RoleNotFound(_) => "NO_GAME_ROLE",
         }
     }
 
@@ -70,7 +81,7 @@ impl AuthError {
     pub fn retcode(&self) -> Option<i64> {
         match self {
             Self::Api(err) | Self::DeviceFingerprint(err) => err.retcode(),
-            Self::Store(_) | Self::AccountNotFound => None,
+            Self::Store(_) | Self::AccountNotFound | Self::NoStoken | Self::RoleNotFound(_) => None,
         }
     }
 
@@ -132,12 +143,14 @@ pub enum QrLoginStatus {
     Expired,
 }
 
-/// 扫码登录服务。
+/// 扫码登录服务，以及由登录凭证换取的其他凭证。
 pub struct MhyAuth {
     http: Client,
     store: CredentialStore,
     /// 设备指纹接口地址，仅在单元测试中替换为本地服务。
     fp_url: String,
+    /// 换取 authkey 的接口地址，同上。
+    authkey_url: String,
 }
 
 impl MhyAuth {
@@ -150,6 +163,7 @@ impl MhyAuth {
             http,
             store,
             fp_url: c::GET_FP_URL.to_owned(),
+            authkey_url: c::GEN_AUTHKEY_URL.to_owned(),
         })
     }
 
@@ -222,6 +236,42 @@ impl MhyAuth {
             }
         })?;
         Ok(updated.ok_or(AuthError::AccountNotFound)?.view())
+    }
+
+    /// 用当前账号的 stoken 换取某个游戏角色的抽卡记录访问凭证，共 1 次请求，失败时不重试。
+    ///
+    /// 缺少登录、stoken 或对应的角色时，在联网之前就报错。
+    pub async fn gen_gacha_authkey(
+        &self,
+        game: Game,
+        uid: &str,
+    ) -> Result<GachaAuthKey, AuthError> {
+        let account = self
+            .store
+            .active_account()?
+            .ok_or(AuthError::AccountNotFound)?;
+        if account.stoken.is_empty() {
+            return Err(AuthError::NoStoken);
+        }
+        let game_biz = fetcher::game_biz(game);
+        let role = account
+            .game_roles
+            .iter()
+            .find(|role| {
+                role.game_biz == game_biz && role.game_uid == uid && !role.region.is_empty()
+            })
+            .ok_or(AuthError::RoleNotFound(game))?;
+
+        let request = self.authkey_request(&account, role)?;
+        let envelope = fetcher::execute(&self.http, request).await?;
+        Ok(GachaAuthKey {
+            authkey: data_str(&envelope, "/authkey")?,
+            authkey_ver: data_str(&envelope, "/authkey_ver")?,
+            sign_type: data_str(&envelope, "/sign_type")?,
+            game_biz: role.game_biz.clone(),
+            region: role.region.clone(),
+            uid: uid.to_owned(),
+        })
     }
 
     /// 同步前调用：为使用已保存账号的配置备齐设备指纹，缺失或过期时申请一次并保存。
@@ -374,6 +424,47 @@ impl MhyAuth {
             .build()?)
     }
 
+    fn authkey_request(
+        &self,
+        account: &MhyAccount,
+        role: &GameRole,
+    ) -> Result<Request, FetchError> {
+        let cookie = format!(
+            "stuid={}; stoken={}; mid={}",
+            account.uid, account.stoken, account.mid
+        );
+        let mut cookie = HeaderValue::from_str(&cookie)
+            .map_err(|_| FetchError::InvalidCookie("stoken 含有非法字符，请重新扫码登录"))?;
+        cookie.set_sensitive(true);
+        let body = json!({
+            "auth_appid": c::AUTH_APPID,
+            "game_biz": role.game_biz,
+            "game_uid": role.game_uid,
+            "region": role.region,
+        });
+        let mut request = self
+            .http
+            .post(&self.authkey_url)
+            .header(COOKIE, cookie)
+            .header(
+                USER_AGENT,
+                format!("{USER_AGENT_PREFIX}{}", c::AUTHKEY_APP_VERSION),
+            )
+            .header(ACCEPT, "application/json")
+            .header(CONTENT_TYPE, "application/json")
+            .header(REFERER, WEB_REFERER)
+            .header("x-rpc-app_version", c::AUTHKEY_APP_VERSION)
+            .header("x-rpc-client_type", c::AUTHKEY_CLIENT_TYPE)
+            .header("DS", ds::generate_ds1(c::DS_SALT_LK2));
+        if let Some(device_id) = account.device.id() {
+            request = request.header("x-rpc-device_id", device_id);
+        }
+        if let Some(device_fp) = account.device.fp() {
+            request = request.header("x-rpc-device_fp", device_fp);
+        }
+        Ok(request.body(body.to_string()).build()?)
+    }
+
     fn passport_post(
         &self,
         url: &str,
@@ -517,6 +608,7 @@ mod tests {
             http: Client::builder().no_proxy().build().unwrap(),
             store: CredentialStore::new(temp.path()),
             fp_url,
+            authkey_url: String::new(),
         }
     }
 
@@ -728,6 +820,126 @@ mod tests {
             serde_json::to_value(QrLoginStatus::Init).unwrap()["state"],
             "init"
         );
+    }
+
+    /// 已保存、并且角色带有区服的账号。
+    fn gacha_account() -> MhyAccount {
+        let mut account = store_tests::account("1");
+        for role in &mut account.game_roles {
+            role.region = format!("region-of-{}", role.game_uid);
+        }
+        account
+    }
+
+    #[tokio::test]
+    async fn authkey_is_exchanged_with_the_role_of_the_requested_uid() {
+        let temp = TempStore::new();
+        temp.store.upsert(gacha_account()).unwrap();
+        let reply = json!({"authkey": "SECRET+key==", "authkey_ver": 1, "sign_type": 2});
+        let (url, requests) = fake_fp_service(vec![reply]);
+        let mut auth = auth_with(&temp, String::new());
+        auth.authkey_url = url;
+
+        // 选中的是另一个角色时，仍以指定的 UID 为准。
+        let authkey = auth
+            .gen_gacha_authkey(Game::Genshin, "100000001")
+            .await
+            .unwrap();
+        assert_eq!(authkey.authkey, "SECRET+key==");
+        assert_eq!((&*authkey.authkey_ver, &*authkey.sign_type), ("1", "2"));
+        assert_eq!(
+            [&authkey.game_biz, &authkey.region, &authkey.uid],
+            ["hk4e_cn", "region-of-100000001", "100000001"]
+        );
+        assert!(!format!("{authkey:?}").contains("SECRET"));
+        assert_eq!(
+            requests.recv_timeout(Duration::from_secs(5)).unwrap(),
+            json!({
+                "auth_appid": "webview_gacha", "game_biz": "hk4e_cn",
+                "game_uid": "100000001", "region": "region-of-100000001"
+            })
+        );
+    }
+
+    #[test]
+    fn authkey_request_carries_a_sensitive_stoken_and_ds1() {
+        let account = gacha_account();
+        let request = auth()
+            .authkey_request(&account, &account.game_roles[0])
+            .unwrap();
+        assert_eq!(request.url().as_str(), c::GEN_AUTHKEY_URL);
+        let headers = request.headers();
+        assert_eq!(
+            headers["cookie"],
+            "stuid=1; stoken=v2_SECRET-stoken; mid=SECRETmid_mhy"
+        );
+        assert!(!format!("{headers:?}").contains("SECRET"), "须标记为敏感");
+        assert!(ds::verify_ds1(
+            c::DS_SALT_LK2,
+            headers["DS"].to_str().unwrap()
+        ));
+        for (name, expected) in [
+            ("x-rpc-app_version", "2.121.0"),
+            ("x-rpc-client_type", "5"),
+            ("x-rpc-device_id", "device-1"),
+        ] {
+            assert_eq!(headers[name], expected, "{name}");
+        }
+        assert!(!headers.contains_key("x-rpc-device_fp"), "没有指纹时不发送");
+    }
+
+    #[tokio::test]
+    async fn authkey_prerequisites_are_checked_before_any_request() {
+        let code = |saved: Option<MhyAccount>, game, uid: &'static str| async move {
+            let temp = TempStore::new();
+            if let Some(account) = saved {
+                temp.store.upsert(account).unwrap();
+            }
+            // 接口地址为空：如果真的发出请求，得到的会是网络错误。
+            let err = auth_with(&temp, String::new())
+                .gen_gacha_authkey(game, uid)
+                .await
+                .unwrap_err();
+            assert!(!err.to_string().contains("SECRET"));
+            err.code()
+        };
+        assert_eq!(
+            code(None, Game::Genshin, "100000001").await,
+            "ACCOUNT_NOT_FOUND"
+        );
+        let without_stoken = MhyAccount {
+            stoken: String::new(),
+            ..gacha_account()
+        };
+        assert_eq!(
+            code(Some(without_stoken), Game::Genshin, "100000001").await,
+            "NO_STOKEN"
+        );
+        // 两款游戏的 UID 可能相同，须同时核对游戏。
+        assert_eq!(
+            code(Some(gacha_account()), Game::StarRail, "100000001").await,
+            "NO_GAME_ROLE"
+        );
+        // 区服未知时无法换取。
+        assert_eq!(
+            code(Some(store_tests::account("1")), Game::Genshin, "100000001").await,
+            "NO_GAME_ROLE"
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_authkey_response_is_an_error_without_secrets() {
+        let temp = TempStore::new();
+        temp.store.upsert(gacha_account()).unwrap();
+        let (url, _requests) = fake_fp_service(vec![json!({"authkey": "SECRET-key"})]);
+        let mut auth = auth_with(&temp, String::new());
+        auth.authkey_url = url;
+        let err = auth
+            .gen_gacha_authkey(Game::Genshin, "100000001")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "INVALID_RESPONSE");
+        assert!(!format!("{err:?}{err}").contains("SECRET"));
     }
 
     #[tokio::test]
