@@ -8,7 +8,7 @@ use std::{
 use hoyo_box_core::{
     auth::{AuthError, CredentialStore, DEFAULT_CREDENTIALS_PATH, MhyAuth, QrLoginSession},
     avatars::{AvatarCache, DEFAULT_AVATAR_DIR},
-    config::{AuthStatus, ConfigError},
+    config::{AuthStatus, ConfigError, EnvSource},
     db::{DEFAULT_DB_PATH, Database, DbError},
     models::{AccountSnapshot, GachaCutoffs, GachaSyncMode, Game},
     sync::{GachaFetch, SyncError, fetch_gacha, fetch_snapshot},
@@ -24,6 +24,7 @@ pub struct AppState {
     /// 抽卡记录同步的冷却，与角色同步互不影响。
     pub gacha_cooldown: CooldownLock,
     env_file: PathBuf,
+    isolated: bool,
     /// 游戏存放日志的目录，从中找到游戏的网页缓存。
     game_log_root: Option<PathBuf>,
     db_path: PathBuf,
@@ -46,6 +47,7 @@ impl AppState {
             cooldown: CooldownLock::default(),
             gacha_cooldown: CooldownLock::default(),
             env_file: root.join(".env"),
+            isolated: false,
             game_log_root,
             db_path: root.join(DEFAULT_DB_PATH),
             db: Mutex::default(),
@@ -53,13 +55,28 @@ impl AppState {
         })
     }
 
+    #[cfg(test)]
+    pub fn isolated(root: &Path) -> Result<Self, AuthError> {
+        let mut state = Self::new(root, Some(root.join("game-logs")))?;
+        state.isolated = true;
+        Ok(state)
+    }
+
+    fn env_source(&self) -> EnvSource<'_> {
+        if self.isolated {
+            EnvSource::Isolated(&self.env_file)
+        } else {
+            EnvSource::Process(&self.env_file)
+        }
+    }
+
     pub fn auth_status(&self) -> Result<AuthStatus, ConfigError> {
-        AuthStatus::load(self.auth.store(), &self.env_file)
+        AuthStatus::load_from(self.auth.store(), self.env_source())
     }
 
     /// 联网拉取某款游戏的全部角色。调用前须取得 [`CooldownLock::acquire`] 的许可。
     pub async fn fetch(&self, game: Game) -> Result<AccountSnapshot, SyncError> {
-        fetch_snapshot(&self.auth, &self.env_file, game).await
+        fetch_snapshot(&self.auth, self.env_source(), game).await
     }
 
     /// 联网拉取某款游戏的新抽卡记录。调用前须取得 `gacha_cooldown` 的许可。
@@ -70,7 +87,15 @@ impl AppState {
         cutoffs: GachaCutoffs,
     ) -> Result<GachaFetch, SyncError> {
         let log_root = self.game_log_root.as_deref();
-        fetch_gacha(&self.auth, &self.env_file, log_root, game, mode, &cutoffs).await
+        fetch_gacha(
+            &self.auth,
+            self.env_source(),
+            log_root,
+            game,
+            mode,
+            &cutoffs,
+        )
+        .await
     }
 
     pub fn with_db<T, E: From<DbError>>(
@@ -101,8 +126,11 @@ impl AppState {
     }
 
     /// 开始新的扫码登录，取代尚未完成的上一次。
-    pub fn begin_qr_login(&self, session: QrLoginSession) {
-        *lock(&self.qr_login) = Some(Arc::new(session));
+    pub fn begin_qr_login(&self, session: QrLoginSession) -> Result<(), AuthError> {
+        let mut current = lock(&self.qr_login);
+        self.auth.check_qr_login(&session)?;
+        *current = Some(Arc::new(session));
+        Ok(())
     }
 
     /// 进行中的扫码登录；票据不符时返回 `None`。
@@ -113,9 +141,18 @@ impl AppState {
             .cloned()
     }
 
-    /// 结束扫码登录，之后不能再用该票据查询。不影响期间新开始的登录。
-    pub fn end_qr_login(&self, ticket: &str) {
-        lock(&self.qr_login).take_if(|session| session.ticket() == ticket);
+    /// 旧弹窗迟到的取消不能影响新会话。退出登录时连尚未取得票据的会话也作废。
+    pub fn cancel_qr_login(&self, ticket: Option<&str>) {
+        let mut current = lock(&self.qr_login);
+        if let Some(ticket) = ticket {
+            let Some(session) = current.as_deref().filter(|s| s.ticket() == ticket) else {
+                return;
+            };
+            self.auth.cancel_qr_login(Some(session));
+        } else {
+            self.auth.cancel_qr_login(None);
+        }
+        *current = None;
     }
 }
 

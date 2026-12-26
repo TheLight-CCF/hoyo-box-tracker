@@ -16,7 +16,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use super::device::Device;
+use super::{AuthError, device::Device};
 use crate::{config::Cookie, fetcher::GameRole};
 
 /// 相对于 [`crate::paths::app_root`] 的默认凭证文件位置。
@@ -159,14 +159,15 @@ struct CredentialFile {
 /// 凭证文件的读写入口。
 pub struct CredentialStore {
     path: PathBuf,
-    lock: Mutex<()>,
+    /// 每次扫码新生成的设备 UUID 同时标识当前会话。作废与落盘共用一把锁。
+    login: Mutex<Option<String>>,
 }
 
 impl CredentialStore {
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
-            lock: Mutex::new(()),
+            login: Mutex::new(None),
         }
     }
 
@@ -191,11 +192,48 @@ impl CredentialStore {
             .find(|account| account.uid == uid))
     }
 
+    pub(super) fn begin_login(&self, device_id: &str) {
+        *self.guard() = Some(device_id.to_owned());
+    }
+
+    pub(super) fn cancel_login(&self, device_id: Option<&str>) {
+        let mut current = self.guard();
+        if device_id.is_none() || current.as_deref() == device_id {
+            *current = None;
+        }
+    }
+
+    pub(super) fn check_login(&self, device_id: &str) -> Result<(), AuthError> {
+        self.login_guard(Some(device_id)).map(drop)
+    }
+
+    /// 同步已有账号时没有扫码会话。扫码时必须持锁校验，并一直持有到原子替换完成。
+    fn login_guard(
+        &self,
+        device_id: Option<&str>,
+    ) -> Result<MutexGuard<'_, Option<String>>, AuthError> {
+        let current = self.guard();
+        if device_id.is_some() && current.as_deref() != device_id {
+            return Err(AuthError::QrLoginNotFound);
+        }
+        Ok(current)
+    }
+
+    #[cfg(test)]
+    pub(super) fn upsert(&self, account: MhyAccount) -> Result<MhyAccount, AuthError> {
+        self.begin_login("test-login");
+        self.upsert_if(account, "test-login")
+    }
+
     /// 新增账号或刷新已有账号的凭证，并设为当前账号。
     ///
     /// 已有账号的备注始终保留；新数据缺少昵称或角色时沿用旧值。
-    pub(super) fn upsert(&self, mut account: MhyAccount) -> Result<MhyAccount, StoreError> {
-        let _guard = self.guard();
+    pub(super) fn upsert_if(
+        &self,
+        mut account: MhyAccount,
+        login: &str,
+    ) -> Result<MhyAccount, AuthError> {
+        let _guard = self.login_guard(Some(login))?;
         let mut file = self.read()?;
         file.active_uid.clone_from(&account.uid);
         match file
@@ -223,9 +261,10 @@ impl CredentialStore {
     pub(super) fn update(
         &self,
         uid: &str,
+        login: Option<&str>,
         apply: impl FnOnce(&mut MhyAccount),
-    ) -> Result<Option<MhyAccount>, StoreError> {
-        let _guard = self.guard();
+    ) -> Result<Option<MhyAccount>, AuthError> {
+        let _guard = self.login_guard(login)?;
         let mut file = self.read()?;
         let Some(account) = file
             .mhy_accounts
@@ -242,15 +281,16 @@ impl CredentialStore {
 
     /// 删除整个凭证文件，包括以前登录过的其他账号。文件损坏时同样可以清除。
     pub(super) fn clear(&self) -> Result<(), StoreError> {
-        let _guard = self.guard();
+        let mut current = self.guard();
+        *current = None;
         match retry_while_denied(|| fs::remove_file(&self.path)) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             result => Ok(result?),
         }
     }
 
-    fn guard(&self) -> MutexGuard<'_, ()> {
-        self.lock.lock().unwrap_or_else(PoisonError::into_inner)
+    fn guard(&self) -> MutexGuard<'_, Option<String>> {
+        self.login.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// 文件损坏时报错而不是重置，防止静默丢失已保存的账号。
@@ -373,6 +413,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stale_login_cannot_write_or_update_credentials() {
+        let temp = TempStore::new();
+        let store = &temp.store;
+        store.begin_login("old");
+        store.check_login("old").unwrap();
+        store.cancel_login(Some("old"));
+        assert!(matches!(
+            store.upsert_if(account("1"), "old"),
+            Err(AuthError::QrLoginNotFound)
+        ));
+        assert!(!temp.path().exists());
+
+        store.begin_login("new");
+        store.upsert_if(account("1"), "new").unwrap();
+        assert!(matches!(
+            store.update("1", Some("old"), |_| panic!("过期会话不能修改账号")),
+            Err(AuthError::QrLoginNotFound)
+        ));
+        store.clear().unwrap();
+        assert!(matches!(
+            store.upsert_if(account("1"), "new"),
+            Err(AuthError::QrLoginNotFound)
+        ));
+        assert!(!temp.path().exists());
+    }
+
+    #[test]
     fn upsert_keeps_note_and_switches_active_account() {
         let temp = TempStore::new();
         assert!(temp.store.active_account().unwrap().is_none());
@@ -412,14 +479,16 @@ pub(crate) mod tests {
 
         let updated = temp
             .store
-            .update("1", |account| account.device.device_fp = "38d8".to_owned())
+            .update("1", None, |account| {
+                account.device.device_fp = "38d8".to_owned()
+            })
             .unwrap()
             .unwrap();
         assert_eq!(updated.device.fp(), Some("38d8"));
         assert_eq!(updated.stoken, account("1").stoken);
         assert_eq!(temp.store.active_account().unwrap().unwrap().uid, "2");
         assert_eq!(temp.store.account("2").unwrap().unwrap().device.fp(), None);
-        assert!(temp.store.update("3", |_| {}).unwrap().is_none());
+        assert!(temp.store.update("3", None, |_| {}).unwrap().is_none());
     }
 
     #[test]

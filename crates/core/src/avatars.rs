@@ -11,7 +11,7 @@ use std::{
 };
 
 use futures_util::{TryStreamExt, stream};
-use reqwest::Client;
+use reqwest::{Client, Url};
 
 use crate::{
     fetcher::{FetchError, constants::GENSHIN_WEAPON_INDEX_URL, fetch_genshin_weapon_index},
@@ -26,12 +26,54 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CONCURRENT_DOWNLOADS: usize = 8;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
+#[derive(Clone, Copy)]
+enum ResourcePolicy {
+    Official,
+    #[cfg(test)]
+    Loopback,
+}
+
+impl ResourcePolicy {
+    fn parse(self, raw: &str) -> Option<Url> {
+        let url = Url::parse(raw).ok()?;
+        // URL 规范化会丢弃空的 userinfo，额外检查原始 authority。
+        let authority = raw.split_once("://")?.1.split(['/', '?', '#']).next()?;
+        if authority.is_empty()
+            || authority.contains('@')
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return None;
+        }
+        let host = url.host_str()?;
+        #[cfg(test)]
+        if matches!(self, Self::Loopback) {
+            return (url.scheme() == "http" && host == "127.0.0.1").then_some(url);
+        }
+        // Url 会将显式默认端口 443 归一化为 None。
+        let official = matches!(host, "mihoyo.com" | "miyoushe.com")
+            || host.ends_with(".mihoyo.com")
+            || host.ends_with(".miyoushe.com");
+        let valid = host.len() <= 253
+            && host.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+        (url.scheme() == "https" && url.port().is_none() && official && valid).then_some(url)
+    }
+}
+
 /// 头像保存为 `<游戏>/<角色 ID>.png`，武器 / 光锥的图标保存为 `<游戏>/items/<物品 ID>.png`。
 ///
 /// 来自《原神》武器图鉴的图标以词条编号保存：它是 3、4 或 6 位，武器 ID 则固定为 5 位，不会重复。
 /// 图鉴的图标带有背景，因此不占用武器 ID，等装备着的武器同步之后就会换成没有背景的图标。
 pub struct AvatarCache {
     http: Client,
+    policy: ResourcePolicy,
     dir: PathBuf,
     /// 《原神》武器图鉴的地址，仅在单元测试中替换为本地服务。
     weapon_index_url: String,
@@ -39,13 +81,20 @@ pub struct AvatarCache {
 
 impl AvatarCache {
     pub fn new(dir: impl Into<PathBuf>) -> Result<Self, FetchError> {
-        let http = Client::builder()
+        Self::with_policy(dir.into(), ResourcePolicy::Official)
+    }
+
+    fn with_policy(dir: PathBuf, policy: ResourcePolicy) -> Result<Self, FetchError> {
+        let builder = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent(USER_AGENT)
-            .timeout(REQUEST_TIMEOUT)
-            .build()?;
+            .timeout(REQUEST_TIMEOUT);
+        #[cfg(test)]
+        let builder = builder.no_proxy();
         Ok(Self {
-            http,
-            dir: dir.into(),
+            http: builder.build()?,
+            policy,
+            dir,
             weapon_index_url: GENSHIN_WEAPON_INDEX_URL.to_owned(),
         })
     }
@@ -112,7 +161,10 @@ impl AvatarCache {
         if missing.is_empty() {
             return Vec::new();
         }
-        let mut index = match fetch_genshin_weapon_index(&self.http, &self.weapon_index_url).await {
+        let Some(url) = self.policy.parse(&self.weapon_index_url) else {
+            return Vec::new();
+        };
+        let mut index = match fetch_genshin_weapon_index(&self.http, url).await {
             Ok(index) => index,
             Err(err) => {
                 let code = err.code();
@@ -149,7 +201,10 @@ impl AvatarCache {
             .collect();
         let result = stream::iter(missing.into_iter().map(Ok))
             .try_for_each_concurrent(CONCURRENT_DOWNLOADS, |(path, url)| async move {
-                let saved = match self.download(url).await {
+                let Some(target) = self.policy.parse(&as_png(url)) else {
+                    return Ok(());
+                };
+                let saved = match self.download(target).await {
                     Ok(bytes) if bytes.starts_with(PNG_SIGNATURE) => {
                         save(&path, &bytes).map_err(|err| err.to_string())
                     }
@@ -169,8 +224,8 @@ impl AvatarCache {
         }
     }
 
-    async fn download(&self, url: &str) -> Result<Vec<u8>, reqwest::Error> {
-        let request = self.http.get(as_png(url));
+    async fn download(&self, url: Url) -> Result<Vec<u8>, reqwest::Error> {
+        let request = self.http.get(url);
         let response = request.send().await?.error_for_status()?;
         Ok(response.bytes().await?.into())
     }
@@ -236,7 +291,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
-    use crate::engine::{convert_starrail, samples};
+    use crate::engine::{convert_genshin, convert_starrail, samples};
 
     /// 使用临时目录的缓存，测试结束后自动删除。
     struct TempCache(AvatarCache);
@@ -247,16 +302,10 @@ mod tests {
         }
 
         fn with_index(url: &str) -> Self {
-            Self(AvatarCache {
-                // 直连本地服务，不受系统代理影响。
-                http: Client::builder()
-                    .user_agent(USER_AGENT)
-                    .no_proxy()
-                    .build()
-                    .unwrap(),
-                dir: std::env::temp_dir().join(format!("hoyo-box-{}", uuid::Uuid::new_v4())),
-                weapon_index_url: url.to_owned(),
-            })
+            let dir = std::env::temp_dir().join(format!("hoyo-box-{}", uuid::Uuid::new_v4()));
+            let mut cache = AvatarCache::with_policy(dir, ResourcePolicy::Loopback).unwrap();
+            cache.weapon_index_url = url.to_owned();
+            Self(cache)
         }
 
         fn cached(&self) -> Vec<u32> {
@@ -309,6 +358,7 @@ mod tests {
                 let (status, body): (_, &[u8]) = match path.as_str() {
                     "/missing.png" => ("404 Not Found", b""),
                     "/page.png" => ("200 OK", b"<html></html>"),
+                    "/redirect.png" => ("302 Found\r\nLocation: /target.png", b""),
                     "/index" => ("200 OK", index.as_bytes()),
                     _ => ("200 OK", b"\x89PNG\r\n\x1a\nimage"),
                 };
@@ -324,6 +374,86 @@ mod tests {
             }
         });
         (origin, receiver)
+    }
+
+    #[test]
+    fn only_official_https_resources_are_allowed() {
+        let policy = ResourcePolicy::Official;
+        for url in [
+            GENSHIN_WEAPON_INDEX_URL,
+            "https://mihoyo.com/",
+            "https://miyoushe.com/",
+            "https://a.b.mihoyo.com:443/icon.png",
+            "https://img-1.miyoushe.com/image.jpg",
+        ] {
+            assert!(policy.parse(url).is_some());
+        }
+        assert_eq!(
+            policy
+                .parse(&as_png("https://img.mihoyo.com/x.jpg"))
+                .unwrap()
+                .query(),
+            Some("x-oss-process=image/format,png")
+        );
+        for url in [
+            "http://img.mihoyo.com/",
+            "https://evilmihoyo.com/",
+            "https://evilmiyoushe.com/",
+            "https://example.com/",
+            "https://mihoyo.com.example.com/",
+            "https://a..mihoyo.com/",
+            "https://-a.mihoyo.com/",
+            "https://user@mihoyo.com/",
+            "https://user:pw@miyoushe.com/",
+            "https://@mihoyo.com/",
+            "https://mihoyo.com:8443/",
+            "https://127.0.0.1/",
+            "http://127.0.0.1/",
+        ] {
+            assert!(policy.parse(url).is_none());
+        }
+    }
+
+    #[test]
+    fn sample_character_and_weapon_icons_pass_official_policy() {
+        for snapshot in [
+            convert_genshin(&samples::genshin(), samples::UID, 0).unwrap(),
+            convert_starrail(&samples::starrail(), samples::UID, 0).unwrap(),
+        ] {
+            let avatars = snapshot.characters.values().map(|c| &c.icon);
+            let equipment = snapshot.weapons().map(|w| &w.icon);
+            for icon in avatars.chain(equipment).filter(|s| !s.is_empty()) {
+                assert!(ResourcePolicy::Official.parse(icon).is_some());
+                assert!(ResourcePolicy::Official.parse(&as_png(icon)).is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn official_policy_blocks_loopback_before_sending() {
+        let (origin, requests) = image_server(weapon_index());
+        let mut cache = TempCache::with_index(&format!("{origin}/index"));
+        cache.0.policy = ResourcePolicy::Official;
+        cache
+            .0
+            .download_missing_items(Game::Genshin, &[(1, format!("{origin}/x.png"))])
+            .await;
+        cache.0.cache_genshin_weapons(&missing(&["test"])).await;
+        assert!(requested(&requests).is_empty());
+    }
+
+    #[tokio::test]
+    async fn images_and_index_never_follow_redirects() {
+        let (origin, requests) = image_server(weapon_index());
+        let url = format!("{origin}/redirect.png");
+        let cache = TempCache::with_index(&url);
+        cache
+            .0
+            .download_missing_items(Game::Genshin, &[(1, url)])
+            .await;
+        cache.0.cache_genshin_weapons(&missing(&["test"])).await;
+        assert_eq!(requested(&requests), ["/redirect.png", "/redirect.png"]);
+        assert!(!cache.0.has_item(Game::Genshin, 1));
     }
 
     /// 到目前为止收到的请求，按路径排序。

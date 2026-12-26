@@ -23,6 +23,7 @@ pub fn register<R: Runtime>(builder: Builder<R>, state: AppState) -> Builder<R> 
         .invoke_handler(tauri::generate_handler![
             auth::start_qr_login,
             auth::poll_qr_login,
+            auth::cancel_qr_login,
             auth::get_auth_status,
             auth::logout,
             sync::sync_game,

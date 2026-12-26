@@ -3,7 +3,7 @@
 // 只在窗口打开期间逐次查询扫码状态，上一次返回之后才安排下一次；登录成功、二维码过期、出错或
 // 窗口关闭后立即停止。重新获取二维码须由用户点击。
 
-import { pollQrLogin, startQrLogin } from "./ipc.js";
+import { cancelQrLogin, pollQrLogin, startQrLogin } from "./ipc.js";
 
 const POLL_INTERVAL_MS = 2000;
 
@@ -40,9 +40,17 @@ async function scanOnce(closed) {
 
   image.hidden = true;
   report("正在获取二维码……");
+  let pending;
+  const cancel = () => {
+    if (pending) void cancelQrLogin(pending).catch(() => {});
+    pending = null;
+  };
   try {
     const { ticket, svg } = await startQrLogin();
+    pending = ticket;
+    // 创建二维码期间也可能关窗，此时收到票据后在 finally 中取消。
     if (closed.aborted) return null;
+    closed.addEventListener("abort", cancel, { once: true });
     image.src = `data:image/svg+xml,${encodeURIComponent(svg)}`;
     image.hidden = false;
     report("请用米游社 App 扫描二维码");
@@ -50,9 +58,14 @@ async function scanOnce(closed) {
       await delay(POLL_INTERVAL_MS, closed);
       if (closed.aborted) return null;
       const result = await poll(ticket);
-      if (result.state === "confirmed") return result.account;
+      if (closed.aborted) return null;
+      if (result.state === "confirmed") {
+        pending = null;
+        return result.account;
+      }
       if (result.state === "scanned") report("已扫码，请在手机上确认登录", "scanned");
       if (result.state === "expired") {
+        pending = null;
         report("二维码已过期", "stopped");
         return null;
       }
@@ -60,6 +73,9 @@ async function scanOnce(closed) {
   } catch (err) {
     report(err.message, "stopped");
     return null;
+  } finally {
+    closed.removeEventListener("abort", cancel);
+    cancel();
   }
 }
 

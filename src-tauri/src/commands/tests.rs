@@ -42,7 +42,7 @@ impl TestApp {
         let root = env::temp_dir().join(format!("hoyo-box-ipc-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(root.join("data")).unwrap();
         // 指向不存在的目录：读取游戏缓存必定失败，不会接触本机真实的游戏，也就不会联网。
-        let state = AppState::new(&root, Some(root.join("game-logs"))).unwrap();
+        let state = AppState::isolated(&root).unwrap();
         let app = register(mock_builder(), state)
             .build(mock_context(noop_assets()))
             .unwrap();
@@ -397,6 +397,23 @@ fn frontend_never_receives_credentials() {
     assert!(!err.to_string().contains("SECRET"), "{err}");
     app.ok("logout", json!({}));
     assert_eq!(app.ok("get_auth_status", json!({}))["logged_in"], false);
+}
+
+#[test]
+fn cancel_qr_login_is_idempotent_and_keeps_saved_credentials() {
+    let app = TestApp::new().log_in();
+    for args in [
+        json!({"ticket": "unknown"}),
+        json!({"ticket": null}),
+        json!({}),
+    ] {
+        app.ok("cancel_qr_login", args);
+        assert!(app.state().auth_status().unwrap().logged_in);
+    }
+    assert_eq!(
+        app.error_code("poll_qr_login", json!({"ticket": "unknown"})),
+        "QR_LOGIN_NOT_FOUND"
+    );
 }
 
 #[test]

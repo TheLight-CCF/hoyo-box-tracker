@@ -97,23 +97,54 @@ pub struct AppConfig {
     pub account: Option<AccountView>,
 }
 
+/// 配置来源。离线测试只允许读取指定的临时文件和凭证库。
+#[derive(Clone, Copy)]
+pub enum EnvSource<'a> {
+    Process(&'a Path),
+    Isolated(&'a Path),
+}
+
 impl AppConfig {
     /// 读取配置。优先级：进程环境变量 > `env_file`（可以不存在）> 扫码登录保存的凭证。
     ///
     /// `.env` 的位置由调用方指定：桌面程序的工作目录取决于启动方式，不能据此查找。
     pub fn load(store: &CredentialStore, env_file: &Path) -> Result<Self, ConfigError> {
-        let file_vars = match dotenvy::from_path_iter(env_file) {
-            Ok(iter) => iter
-                .collect::<Result<HashMap<_, _>, _>>()
-                .map_err(redact_dotenv_error)?,
-            Err(err) if err.not_found() => HashMap::new(),
-            Err(err) => return Err(redact_dotenv_error(err)),
-        };
+        Self::load_from(store, EnvSource::Process(env_file))
+    }
+
+    pub fn load_from(store: &CredentialStore, source: EnvSource<'_>) -> Result<Self, ConfigError> {
+        Self::load_with(store, source, |key| std::env::var(key).ok())
+    }
+
+    fn load_with(
+        store: &CredentialStore,
+        source: EnvSource<'_>,
+        process: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
+        let file_vars = match source {
+            EnvSource::Process(path) => match dotenvy::from_path_iter(path) {
+                Ok(iter) => iter.collect::<Result<HashMap<_, _>, _>>(),
+                Err(err) if err.not_found() => Ok(HashMap::new()),
+                Err(err) => Err(err),
+            },
+            EnvSource::Isolated(path) => {
+                let bytes = match std::fs::read(path) {
+                    Ok(bytes) => bytes,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(err) => return Err(ConfigError::Io(err.kind())),
+                };
+                // dotenvy 展开变量时会自行读取进程环境，隔离测试文件禁用 $ 语法。
+                if bytes.contains(&b'$') {
+                    return Err(ConfigError::Malformed);
+                }
+                dotenvy::from_read_iter(bytes.as_slice()).collect()
+            }
+        }
+        .map_err(redact_dotenv_error)?;
         Self::resolve(
-            |key| {
-                std::env::var(key)
-                    .ok()
-                    .or_else(|| file_vars.get(key).cloned())
+            |key| match source {
+                EnvSource::Process(_) => process(key).or_else(|| file_vars.get(key).cloned()),
+                EnvSource::Isolated(_) => file_vars.get(key).cloned(),
             },
             || store.active_account(),
         )
@@ -197,7 +228,11 @@ pub struct AuthStatus {
 impl AuthStatus {
     /// 读取本地的登录状态。不联网，因此并不知道凭证是否已被米游社作废。
     pub fn load(store: &CredentialStore, env_file: &Path) -> Result<Self, ConfigError> {
-        match AppConfig::load(store, env_file) {
+        Self::load_from(store, EnvSource::Process(env_file))
+    }
+
+    pub fn load_from(store: &CredentialStore, source: EnvSource<'_>) -> Result<Self, ConfigError> {
+        match AppConfig::load_from(store, source) {
             Ok(config) => Ok(config.into()),
             Err(ConfigError::NotLoggedIn) => Ok(Self::default()),
             Err(err) => Err(err),
@@ -337,12 +372,39 @@ mod tests {
     }
 
     #[test]
+    fn isolated_config_ignores_process_and_uses_file_and_saved_account() {
+        let temp = TempStore::new();
+        let path = temp.path().with_file_name(".env");
+        let process = |key: &str| match key {
+            "MYS_COOKIE" => Some("ltoken=host".to_owned()),
+            "GENSHIN_UID" | "STARRAIL_UID" => Some("999".to_owned()),
+            _ => None,
+        };
+        let load = || AppConfig::load_with(&temp.store, EnvSource::Isolated(&path), process);
+        assert!(matches!(load(), Err(ConfigError::NotLoggedIn)));
+        temp.write_accounts(&[account("1")]);
+        std::fs::write(&path, "STARRAIL_UID=100000009").unwrap();
+        let saved = load().unwrap();
+        assert!(saved.account.is_some());
+        assert_eq!(saved.genshin_uid.as_deref(), Some("500000001"));
+        assert_eq!(saved.starrail_uid.as_deref(), Some("100000009"));
+        std::fs::write(&path, "MYS_COOKIE=ltoken=file").unwrap();
+        assert_eq!(load().unwrap().cookie.get("ltoken"), Some("file"));
+        let normal = AppConfig::load_with(&temp.store, EnvSource::Process(&path), process).unwrap();
+        assert_eq!(normal.cookie.get("ltoken"), Some("host"));
+        std::fs::write(&path, "MYS_COOKIE=$MYS_COOKIE").unwrap();
+        assert!(matches!(load(), Err(ConfigError::Malformed)));
+    }
+
+    #[test]
     fn env_file_is_read_only_from_the_given_path() {
         let temp = TempStore::new();
         temp.write_accounts(&[account("1")]);
         let env_file = temp.path().with_file_name(".env");
-        let uid =
-            || AppConfig::load(&temp.store, &env_file).map(|config| config.starrail_uid.unwrap());
+        let uid = || {
+            AppConfig::load_from(&temp.store, EnvSource::Isolated(&env_file))
+                .map(|config| config.starrail_uid.unwrap())
+        };
         assert_eq!(uid().unwrap(), "100000002", ".env 不存在时使用已保存的角色");
 
         std::fs::write(&env_file, "STARRAIL_UID=100000009").unwrap();

@@ -8,7 +8,7 @@ use thiserror::Error;
 
 use crate::{
     auth::{AuthError, MhyAuth},
-    config::{AppConfig, AuthStatus, ConfigError, Cookie},
+    config::{AppConfig, AuthStatus, ConfigError, Cookie, EnvSource},
     engine::{convert_genshin, convert_starrail},
     fetcher::{
         FetchError, FetchedFiveStars, FetchedGacha, GameRole, MysClient, fetch_gacha_logs,
@@ -75,10 +75,10 @@ fn fixable<'a>(login: &'a SyncError, cache: &'a SyncError) -> &'a SyncError {
 /// 以当前登录的账号拉取某款游戏的全部角色。
 pub async fn fetch_snapshot(
     auth: &MhyAuth,
-    env_file: &Path,
+    env_file: EnvSource<'_>,
     game: Game,
 ) -> Result<AccountSnapshot, SyncError> {
-    let mut config = AppConfig::load(auth.store(), env_file)?;
+    let mut config = AppConfig::load_from(auth.store(), env_file)?;
     let uid = config
         .uid(game)
         .ok_or(SyncError::NoGameRole(game))?
@@ -129,7 +129,7 @@ impl GachaFetch {
 /// 只有用到游戏缓存时才会读取。
 pub async fn fetch_gacha(
     auth: &MhyAuth,
-    env_file: &Path,
+    env_file: EnvSource<'_>,
     log_root: Option<&Path>,
     game: Game,
     mode: GachaSyncMode,
@@ -156,7 +156,7 @@ pub async fn fetch_gacha(
     };
     let by_cache = async {
         // 已登录并绑定了角色时，缓存必须属于同一个角色。
-        let status = AuthStatus::load(auth.store(), env_file)?;
+        let status = AuthStatus::load_from(auth.store(), env_file)?;
         let role = status.role(game);
         let log_root = log_root.ok_or(GachaCacheError::CacheNotFound(game))?;
         let mut authkey = read_gacha_authkey(log_root, game)?;
@@ -244,8 +244,11 @@ fn miyoushe_failure(err: &FetchError) -> Option<String> {
 /// 查询星铁五星统计所用的 Cookie 与游戏角色，不联网。
 ///
 /// 它不需要 stoken，因此 `.env` 中的 Cookie 同样可用，只是须同时填写 UID。
-fn starrail_login(auth: &MhyAuth, env_file: &Path) -> Result<(Cookie, GameRole), SyncError> {
-    let config = AppConfig::load(auth.store(), env_file)?;
+fn starrail_login(
+    auth: &MhyAuth,
+    env_file: EnvSource<'_>,
+) -> Result<(Cookie, GameRole), SyncError> {
+    let config = AppConfig::load_from(auth.store(), env_file)?;
     let role = config.role(Game::StarRail);
     let role = role.ok_or(SyncError::NoGameRole(Game::StarRail))?;
     Ok((config.cookie, role))
@@ -255,8 +258,8 @@ fn starrail_login(auth: &MhyAuth, env_file: &Path) -> Result<(Cookie, GameRole),
 ///
 /// 换取访问凭证需要扫码登录保存的 stoken。`.env` 中的 Cookie 不含它，也不能与已保存的账号混用，
 /// 因此设置了 `MYS_COOKIE` 时视为缺少 stoken。
-fn gacha_uid(auth: &MhyAuth, env_file: &Path, game: Game) -> Result<String, SyncError> {
-    let config = AppConfig::load(auth.store(), env_file)?;
+fn gacha_uid(auth: &MhyAuth, env_file: EnvSource<'_>, game: Game) -> Result<String, SyncError> {
+    let config = AppConfig::load_from(auth.store(), env_file)?;
     if !config.account.as_ref().is_some_and(|it| it.has_stoken) {
         return Err(AuthError::NoStoken.into());
     }
@@ -274,9 +277,13 @@ mod tests {
 
     async fn failure(temp: &TempStore, game: Game) -> SyncError {
         let auth = MhyAuth::new(crate::auth::CredentialStore::new(temp.path())).unwrap();
-        fetch_snapshot(&auth, &temp.path().with_file_name(".env"), game)
-            .await
-            .unwrap_err()
+        fetch_snapshot(
+            &auth,
+            EnvSource::Isolated(&temp.path().with_file_name(".env")),
+            game,
+        )
+        .await
+        .unwrap_err()
     }
 
     /// 缺少登录或角色时应当在联网之前就报错。
@@ -488,10 +495,17 @@ mod tests {
         let log_root = fake.log_root();
         let code = async |mode, log_root| {
             let cutoffs = GachaCutoffs::default();
-            fetch_gacha(&auth, &env_file, log_root, Game::Genshin, mode, &cutoffs)
-                .await
-                .unwrap_err()
-                .code()
+            fetch_gacha(
+                &auth,
+                EnvSource::Isolated(&env_file),
+                log_root,
+                Game::Genshin,
+                mode,
+                &cutoffs,
+            )
+            .await
+            .unwrap_err()
+            .code()
         };
         for log_root in [Some(log_root.as_path()), None] {
             assert_eq!(
@@ -515,7 +529,7 @@ mod tests {
         let temp = TempStore::new();
         let auth = MhyAuth::new(crate::auth::CredentialStore::new(temp.path())).unwrap();
         let env_file = temp.path().with_file_name(".env");
-        let uid = |game| gacha_uid(&auth, &env_file, game);
+        let uid = |game| gacha_uid(&auth, EnvSource::Isolated(&env_file), game);
         let code = |game| uid(game).unwrap_err().code();
         assert_eq!(code(Game::Genshin), "NOT_LOGGED_IN");
 
@@ -544,7 +558,7 @@ mod tests {
         let auth = MhyAuth::new(crate::auth::CredentialStore::new(temp.path())).unwrap();
         let env_file = temp.path().with_file_name(".env");
         let login = || {
-            starrail_login(&auth, &env_file)
+            starrail_login(&auth, EnvSource::Isolated(&env_file))
                 .map(|(cookie, role)| {
                     let cookie_token = cookie.get("cookie_token").map(str::to_owned);
                     (cookie_token.unwrap_or_default(), role.game_uid, role.region)

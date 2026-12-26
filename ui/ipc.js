@@ -16,6 +16,7 @@ export const syncGame = (game) => invoke("sync_game", { game });
 export const syncGacha = (game, mode = "auto", full = false) =>
   invoke("sync_gacha", { game, mode, full });
 export const startQrLogin = () => invoke("start_qr_login");
+export const cancelQrLogin = (ticket) => invoke("cancel_qr_login", { ticket });
 export const pollQrLogin = (ticket) => invoke("poll_qr_login", { ticket });
 
 export const getStatus = () => invoke("get_status");

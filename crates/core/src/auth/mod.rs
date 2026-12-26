@@ -55,6 +55,8 @@ pub enum AuthError {
     Store(#[from] StoreError),
     #[error("申请设备指纹失败：{0}")]
     DeviceFingerprint(#[source] FetchError),
+    #[error("扫码登录会话已失效，请重新扫码")]
+    QrLoginNotFound,
     #[error("账号不存在，请先扫码登录")]
     AccountNotFound,
     #[error(
@@ -71,6 +73,7 @@ impl AuthError {
             Self::Api(err) => err.code(),
             Self::Store(err) => err.code(),
             Self::DeviceFingerprint(_) => "DEVICE_FINGERPRINT",
+            Self::QrLoginNotFound => "QR_LOGIN_NOT_FOUND",
             Self::AccountNotFound => "ACCOUNT_NOT_FOUND",
             Self::NoStoken => "NO_STOKEN",
             Self::RoleNotFound(_) => "NO_GAME_ROLE",
@@ -81,7 +84,11 @@ impl AuthError {
     pub fn retcode(&self) -> Option<i64> {
         match self {
             Self::Api(err) | Self::DeviceFingerprint(err) => err.retcode(),
-            Self::Store(_) | Self::AccountNotFound | Self::NoStoken | Self::RoleNotFound(_) => None,
+            Self::Store(_)
+            | Self::QrLoginNotFound
+            | Self::AccountNotFound
+            | Self::NoStoken
+            | Self::RoleNotFound(_) => None,
         }
     }
 
@@ -171,11 +178,28 @@ impl MhyAuth {
         &self.store
     }
 
+    /// 取消指定会话，或无条件作废当前会话（包括仍在创建中的二维码）。
+    pub fn cancel_qr_login(&self, session: Option<&QrLoginSession>) {
+        self.store
+            .cancel_login(session.map(|s| s.device_id.as_str()));
+    }
+
+    pub fn check_qr_login(&self, session: &QrLoginSession) -> Result<(), AuthError> {
+        self.store.check_login(&session.device_id)
+    }
+
     /// 创建登录二维码。
     pub async fn create_qr_login(&self) -> Result<QrLoginSession, AuthError> {
+        self.create_qr_login_at(c::CREATE_QR_LOGIN_URL).await
+    }
+
+    async fn create_qr_login_at(&self, url: &str) -> Result<QrLoginSession, AuthError> {
         let device_id = uuid::Uuid::new_v4().to_string();
-        let request = self.qr_request(c::CREATE_QR_LOGIN_URL, &json!({}), &device_id)?;
+        // 在发出创建请求前取代旧会话，迟到的创建响应也不能恢复已作废的会话。
+        self.store.begin_login(&device_id);
+        let request = self.qr_request(url, &json!({}), &device_id)?;
         let envelope = fetcher::execute(&self.http, request).await?;
+        self.store.check_login(&device_id)?;
         Ok(QrLoginSession {
             url: data_str(&envelope, "/url")?,
             ticket: data_str(&envelope, "/ticket")?,
@@ -192,11 +216,20 @@ impl MhyAuth {
         &self,
         session: &QrLoginSession,
     ) -> Result<QrLoginStatus, AuthError> {
+        self.poll_qr_status_at(session, c::QUERY_QR_LOGIN_URL).await
+    }
+
+    async fn poll_qr_status_at(
+        &self,
+        session: &QrLoginSession,
+        url: &str,
+    ) -> Result<QrLoginStatus, AuthError> {
         if Instant::now() >= session.expires_at {
             return Ok(QrLoginStatus::Expired);
         }
+        self.check_qr_login(session)?;
         let request = self.qr_request(
-            c::QUERY_QR_LOGIN_URL,
+            url,
             &json!({ "ticket": session.ticket }),
             &session.device_id,
         )?;
@@ -206,6 +239,7 @@ impl MhyAuth {
             }
             result => result?,
         };
+        self.check_qr_login(session)?;
         match parse_status(&envelope)? {
             Progress::Init => Ok(QrLoginStatus::Init),
             Progress::Scanned => Ok(QrLoginStatus::Scanned),
@@ -224,12 +258,23 @@ impl MhyAuth {
 
     /// 重新查询已登录账号绑定的游戏角色并保存。
     pub async fn refresh_game_roles(&self, uid: &str) -> Result<AccountView, AuthError> {
+        self.refresh_roles(uid, None).await
+    }
+
+    async fn refresh_roles(
+        &self,
+        uid: &str,
+        login: Option<&str>,
+    ) -> Result<AccountView, AuthError> {
         let account = self.store.account(uid)?.ok_or(AuthError::AccountNotFound)?;
+        if let Some(id) = login {
+            self.store.check_login(id)?;
+        }
         let device = &account.device;
         let roles = MysClient::new(&account.cookie(), device.id(), device.fp())?
             .fetch_game_roles()
             .await?;
-        let updated = self.store.update(uid, |account| {
+        let updated = self.store.update(uid, login, |account| {
             // 查询结果为空多半是接口字段有变，保留已知的 UID。
             if !roles.is_empty() {
                 account.game_roles = roles;
@@ -279,14 +324,14 @@ impl MhyAuth {
     /// 手动指定了 Cookie 或设备标识时不做任何事。
     pub async fn ensure_device_fp(&self, config: &mut AppConfig) -> Result<(), AuthError> {
         if let Some(uid) = &config.device_account {
-            let device = self.ensure_device(uid).await?;
+            let device = self.ensure_device(uid, None).await?;
             config.device_id = Some(device.device_id);
             config.device_fp = Some(device.device_fp);
         }
         Ok(())
     }
 
-    async fn ensure_device(&self, uid: &str) -> Result<Device, AuthError> {
+    async fn ensure_device(&self, uid: &str, login: Option<&str>) -> Result<Device, AuthError> {
         let saved = self
             .store
             .account(uid)?
@@ -296,6 +341,9 @@ impl MhyAuth {
             return Ok(saved);
         }
 
+        if let Some(id) = login {
+            self.store.check_login(id)?;
+        }
         let device = match self.register_device(saved.clone().seeded()).await {
             Ok(device) => device,
             // 旧指纹通常仍然可用，刷新失败不应妨碍本次同步。
@@ -306,7 +354,7 @@ impl MhyAuth {
             Err(err) => return Err(AuthError::DeviceFingerprint(err)),
         };
         self.store
-            .update(uid, |account| account.device.clone_from(&device))?
+            .update(uid, login, |account| account.device.clone_from(&device))?
             .ok_or(AuthError::AccountNotFound)?;
         tracing::info!("设备指纹已登记并保存");
         Ok(device)
@@ -328,9 +376,11 @@ impl MhyAuth {
         identity: Identity,
         device_id: &str,
     ) -> Result<AccountView, AuthError> {
+        self.store.check_login(device_id)?;
         let cookie_token = self
             .exchange(&identity, c::TOKEN_TYPE_COOKIE_TOKEN, device_id)
             .await?;
+        self.store.check_login(device_id)?;
         // cookie_token 已足以访问战绩接口，ltoken 仅作补充，失败不阻断登录。
         let ltoken = self
             .exchange(&identity, c::TOKEN_TYPE_LTOKEN, device_id)
@@ -339,25 +389,33 @@ impl MhyAuth {
                 tracing::warn!(code = err.code(), "换取 ltoken 失败，仅使用 cookie_token");
                 String::new()
             });
+        self.store.check_login(device_id)?;
         let name = self.nickname(&identity.aid).await.unwrap_or_default();
 
-        let account = self.store.upsert(MhyAccount {
-            uid: identity.aid,
-            name,
-            server_type: "official".to_owned(),
-            stoken: identity.stoken,
-            mid: identity.mid,
-            cookie_token,
-            ltoken,
-            device: Device::new(device_id),
-            ..MhyAccount::default()
-        })?;
+        let account = self.store.upsert_if(
+            MhyAccount {
+                uid: identity.aid,
+                name,
+                server_type: "official".to_owned(),
+                stoken: identity.stoken,
+                mid: identity.mid,
+                cookie_token,
+                ltoken,
+                device: Device::new(device_id),
+                ..MhyAccount::default()
+            },
+            device_id,
+        )?;
 
         // 登录本身已成功并保存，以下步骤失败时都可以稍后重试。
-        if let Err(err) = self.ensure_device(&account.uid).await {
+        self.store.check_login(device_id)?;
+        if let Err(err) = self.ensure_device(&account.uid, Some(device_id)).await {
             tracing::warn!(code = err.code(), "{err}，将在下次同步时重试");
         }
-        match self.refresh_game_roles(&account.uid).await {
+        self.store.check_login(device_id)?;
+        let roles = self.refresh_roles(&account.uid, Some(device_id)).await;
+        self.store.check_login(device_id)?;
+        match roles {
             Ok(view) => Ok(view),
             Err(err) => {
                 tracing::warn!(code = err.code(), "查询绑定角色失败：{err}");
@@ -565,6 +623,13 @@ mod tests {
 
     /// 本地假指纹服务：依次以给定内容作为 `data` 应答，并交出收到的请求体。
     fn fake_fp_service(replies: Vec<Value>) -> (String, Receiver<Value>) {
+        fake_service(replies, || {})
+    }
+
+    fn fake_service(
+        replies: Vec<Value>,
+        before_reply: impl Fn() + Send + 'static,
+    ) -> (String, Receiver<Value>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/getFp", listener.local_addr().unwrap());
         let (sender, receiver) = mpsc::channel();
@@ -586,6 +651,7 @@ mod tests {
                 stream.read_exact(&mut body).unwrap();
                 sender.send(serde_json::from_slice(&body).unwrap()).unwrap();
 
+                before_reply();
                 let text = json!({"retcode": 0, "message": "OK", "data": reply}).to_string();
                 write!(
                     stream.get_mut(),
@@ -720,6 +786,73 @@ mod tests {
         config.device_account = None;
         auth().ensure_device_fp(&mut config).await.unwrap();
         assert_eq!(config.device_fp, None);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Invalidation {
+        Cancel,
+        Replace,
+        Logout,
+    }
+
+    async fn delayed_confirmation(action: Invalidation) {
+        let temp = TempStore::new();
+        let mut auth = auth_with(&temp, String::new());
+        // 即使存活检查回归，也不能让后续 HTTPS 换票请求离开本机。
+        let proxy = reqwest::Proxy::https("http://127.0.0.1:1").unwrap();
+        auth.http = Client::builder().proxy(proxy).build().unwrap();
+        let mut tickets = vec![json!({"ticket": "old", "url": "qr"})];
+        if matches!(action, Invalidation::Replace) {
+            tickets.push(json!({"ticket": "new", "url": "qr"}));
+        }
+        let (create, _requests) = fake_service(tickets, || {});
+        let old = auth.create_qr_login_at(&create).await.unwrap();
+        let confirmed = json!({
+            "status": "Confirmed",
+            "tokens": [{"token_type": 1, "token": "v2_fake"}],
+            "user_info": {"aid": "1", "mid": "fake"}
+        });
+        // 收到查询后扣住确认响应，直到取消、重新扫码或退出登录已经完成。
+        let (release, wait) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let (query, incoming) = fake_service(vec![confirmed], move || {
+            wait.recv_timeout(timeout).unwrap();
+        });
+        let invalidate = async {
+            let request = tokio::task::spawn_blocking(move || incoming.recv_timeout(timeout))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(request["ticket"], old.ticket());
+            match action {
+                Invalidation::Cancel => auth.cancel_qr_login(Some(&old)),
+                Invalidation::Replace => {
+                    let new = auth.create_qr_login_at(&create).await.unwrap();
+                    auth.cancel_qr_login(Some(&old));
+                    auth.check_qr_login(&new).unwrap();
+                }
+                Invalidation::Logout => auth.logout().unwrap(),
+            }
+            release.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(auth.poll_qr_status_at(&old, &query), invalidate);
+        assert!(matches!(result, Err(AuthError::QrLoginNotFound)));
+        assert!(!temp.path().exists());
+    }
+
+    #[tokio::test]
+    async fn cancelled_login_discards_inflight_confirmation() {
+        delayed_confirmation(Invalidation::Cancel).await;
+    }
+
+    #[tokio::test]
+    async fn new_login_discards_inflight_confirmation() {
+        delayed_confirmation(Invalidation::Replace).await;
+    }
+
+    #[tokio::test]
+    async fn logout_discards_inflight_confirmation() {
+        delayed_confirmation(Invalidation::Logout).await;
     }
 
     #[tokio::test]

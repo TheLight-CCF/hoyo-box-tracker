@@ -14,7 +14,7 @@ use crate::models::ItemIcon;
 /// `item_id` 是图鉴自己的词条编号，不是武器 ID。`http` 不能带有默认的 Cookie 或设备请求头。
 pub(crate) async fn fetch_genshin_weapon_index(
     http: &Client,
-    url: &str,
+    url: reqwest::Url,
 ) -> Result<Vec<ItemIcon>, FetchError> {
     parse_index(&execute(http, http.get(url).build()?).await?)
 }

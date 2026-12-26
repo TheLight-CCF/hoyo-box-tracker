@@ -33,7 +33,7 @@ pub async fn start_qr_login(state: State<'_, AppState>) -> CommandResult<QrLogin
             .min_dimensions(240, 240)
             .build(),
     };
-    state.begin_qr_login(session);
+    state.begin_qr_login(session)?;
     Ok(login)
 }
 
@@ -55,9 +55,15 @@ pub async fn poll_qr_login(
         Err(err) => err.is_transient(),
     };
     if !pending {
-        state.end_qr_login(&ticket);
+        state.cancel_qr_login(Some(&ticket));
     }
     Ok(result?)
+}
+
+/// 关窗时按票据取消；未指定票据时取消当前扫码登录。
+#[tauri::command(async)]
+pub fn cancel_qr_login(state: State<'_, AppState>, ticket: Option<String>) {
+    state.cancel_qr_login(ticket.as_deref());
 }
 
 /// 本地保存的登录状态，不联网验证。
@@ -69,5 +75,6 @@ pub fn get_auth_status(state: State<'_, AppState>) -> CommandResult<AuthStatus> 
 /// 清除本机保存的登录凭证。已同步的数据不受影响。
 #[tauri::command(async)]
 pub fn logout(state: State<'_, AppState>) -> CommandResult<()> {
+    state.cancel_qr_login(None);
     Ok(state.auth.logout()?)
 }
