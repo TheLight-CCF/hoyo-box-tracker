@@ -21,6 +21,9 @@ use crate::{
     models::{GachaAuthKey, Game},
 };
 
+const MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LINE_BYTES: u64 = 64 * 1024;
 const URL_SCHEME: &[u8] = b"https://";
 
 #[derive(Debug, Error)]
@@ -104,19 +107,37 @@ fn find_data_dir(log_root: &Path, game: Game) -> Option<PathBuf> {
     let client = client(game);
     let log_dir = log_root.join(client.log_dir);
     client.logs.iter().find_map(|log| {
-        let mut reader = BufReader::new(open_shared(&log_dir.join(log)).ok()?);
+        let file = open_shared(&log_dir.join(log)).ok()?;
+        if file.metadata().ok()?.len() > MAX_LOG_BYTES {
+            return None;
+        }
+        // 日志可能在扫描期间增长，限制底层读取量，额外一字节用于识别截断。
+        let mut reader = BufReader::new(file.take(MAX_LOG_BYTES + 1));
         let mut checked = HashSet::new();
         let mut line = Vec::new();
         // 日志可能很大，而路径通常在开头，因此逐行读取，找到即止。
-        while reader.read_until(b'\n', &mut line).ok()? > 0 {
+        loop {
+            line.clear();
+            let size = reader
+                .by_ref()
+                .take(MAX_LINE_BYTES + 1)
+                .read_until(b'\n', &mut line)
+                .ok()?;
+            if size == 0 || (reader.get_ref().limit() == 0 && reader.buffer().is_empty()) {
+                return None;
+            }
+            if size as u64 > MAX_LINE_BYTES {
+                if !line.ends_with(b"\n") {
+                    reader.skip_until(b'\n').ok()?;
+                }
+                continue;
+            }
             for path in data_dirs_in(&String::from_utf8_lossy(&line), client.data_dir) {
                 if checked.insert(path.to_owned()) && Path::new(path).is_dir() {
                     return Some(PathBuf::from(path));
                 }
             }
-            line.clear();
         }
-        None
     })
 }
 
@@ -167,8 +188,19 @@ fn parse_version(name: &str) -> Option<Vec<u64>> {
 }
 
 fn read_shared(path: &Path) -> io::Result<Vec<u8>> {
+    let file = open_shared(path)?;
+    if file.metadata()?.len() > MAX_CACHE_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    read_cache(file, MAX_CACHE_BYTES)
+}
+
+fn read_cache(mut reader: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    open_shared(path)?.read_to_end(&mut bytes)?;
+    reader.by_ref().take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 == limit && reader.read(&mut [0])? != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     Ok(bytes)
 }
 
@@ -317,6 +349,55 @@ pub(crate) mod tests {
 
     fn latest(urls: &[String], game: Game) -> Option<String> {
         latest_authkey(&cache_file(urls), game).map(|authkey| authkey.authkey)
+    }
+
+    #[test]
+    fn cache_limit_rejects_growth_and_oversized_files() {
+        assert_eq!(read_cache(&b"abcd"[..], 4).unwrap(), b"abcd");
+        assert_eq!(
+            read_cache(&b"abcde"[..], 4).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let fake = FakeGame::new(Game::Genshin);
+        fake.write_log(0, &fake.log_line());
+        fake.write_cache("1", b"");
+        let path = find_cache_file(&fake.data_dir()).unwrap();
+        fs::File::create(path)
+            .unwrap()
+            .set_len(MAX_CACHE_BYTES + 1)
+            .unwrap();
+        assert!(matches!(
+            fake.read(),
+            Err(GachaCacheError::Unreadable {
+                kind: io::ErrorKind::InvalidData,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn oversized_log_lines_are_skipped_and_previous_log_is_used_for_large_files() {
+        let fake = FakeGame::new(Game::StarRail);
+        fs::create_dir_all(fake.data_dir()).unwrap();
+        let locate = || find_data_dir(&fake.log_root(), fake.game);
+        let long = format!(
+            "{} {}\n",
+            "x".repeat(MAX_LINE_BYTES as usize),
+            fake.data_dir().display()
+        );
+        fake.write_log(0, &long);
+        assert!(locate().is_none());
+        fake.write_log(0, &format!("{long}{}", fake.log_line()));
+        assert_eq!(locate(), Some(fake.data_dir()));
+        let game = client(fake.game);
+        let path = fake.log_root().join(game.log_dir).join(game.logs[0]);
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(MAX_LOG_BYTES).unwrap();
+        assert_eq!(locate(), Some(fake.data_dir()));
+        file.set_len(MAX_LOG_BYTES + 1).unwrap();
+        assert!(locate().is_none());
+        fake.write_log(1, &fake.log_line());
+        assert_eq!(locate(), Some(fake.data_dir()));
     }
 
     #[test]

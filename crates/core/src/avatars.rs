@@ -14,7 +14,9 @@ use futures_util::{TryStreamExt, stream};
 use reqwest::{Client, Url};
 
 use crate::{
-    fetcher::{FetchError, constants::GENSHIN_WEAPON_INDEX_URL, fetch_genshin_weapon_index},
+    fetcher::{
+        FetchError, constants::GENSHIN_WEAPON_INDEX_URL, fetch_genshin_weapon_index, read_limited,
+    },
     models::{AccountSnapshot, Game, ItemIcon},
 };
 
@@ -23,6 +25,7 @@ pub const DEFAULT_AVATAR_DIR: &str = "data/avatars";
 
 const USER_AGENT: &str = concat!("hoyo-box-tracker/", env!("CARGO_PKG_VERSION"));
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 const CONCURRENT_DOWNLOADS: usize = 8;
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 
@@ -162,13 +165,14 @@ impl AvatarCache {
             return Vec::new();
         }
         let Some(url) = self.policy.parse(&self.weapon_index_url) else {
+            tracing::warn!("武器图鉴地址未通过白名单校验");
             return Vec::new();
         };
         let mut index = match fetch_genshin_weapon_index(&self.http, url).await {
             Ok(index) => index,
             Err(err) => {
                 let code = err.code();
-                tracing::warn!(code, "读取武器图鉴失败，缺少的图标留待下次同步：{err}");
+                tracing::warn!(code, "读取武器图鉴失败，缺少的图标留待下次同步");
                 return Vec::new();
             }
         };
@@ -201,33 +205,43 @@ impl AvatarCache {
             .collect();
         let result = stream::iter(missing.into_iter().map(Ok))
             .try_for_each_concurrent(CONCURRENT_DOWNLOADS, |(path, url)| async move {
+                let resource = path
+                    .strip_prefix(&self.dir)
+                    .unwrap_or(Path::new("image"))
+                    .display();
                 let Some(target) = self.policy.parse(&as_png(url)) else {
+                    tracing::warn!(%resource, "图片地址未通过白名单校验");
                     return Ok(());
                 };
-                let saved = match self.download(target).await {
-                    Ok(bytes) if bytes.starts_with(PNG_SIGNATURE) => {
-                        save(&path, &bytes).map_err(|err| err.to_string())
+                let reason = match self.download(target).await {
+                    Ok(Some(bytes)) if bytes.starts_with(PNG_SIGNATURE) => {
+                        match save(&path, &bytes) {
+                            Ok(()) => return Ok(()),
+                            Err(err) => err.kind().to_string(),
+                        }
                     }
-                    Ok(_) => Err("内容不是 PNG 图片".to_owned()),
-                    // 其余的多半同样会失败，不必逐个等到超时。
-                    Err(err) if err.is_connect() || err.is_timeout() => return Err(err),
-                    Err(err) => Err(err.to_string()),
+                    Ok(Some(_)) => "内容不是 PNG 图片".to_owned(),
+                    Ok(None) => "图片超过 10 MiB".to_owned(),
+                    Err(err) => {
+                        let err = err.without_url();
+                        if err.is_connect() || err.is_timeout() {
+                            return Err((resource.to_string(), err));
+                        }
+                        err.to_string()
+                    }
                 };
-                if let Err(reason) = saved {
-                    tracing::warn!(%url, reason, "跳过一张图片");
-                }
+                tracing::warn!(%resource, reason, "跳过一张图片");
                 Ok(())
             })
             .await;
-        if let Err(err) = result {
-            tracing::warn!(%err, "网络不通，剩余的图片留待下次同步");
+        if let Err((resource, reason)) = result {
+            tracing::warn!(resource, %reason, "网络不通，剩余的图片留待下次同步");
         }
     }
 
-    async fn download(&self, url: Url) -> Result<Vec<u8>, reqwest::Error> {
-        let request = self.http.get(url);
-        let response = request.send().await?.error_for_status()?;
-        Ok(response.bytes().await?.into())
+    async fn download(&self, url: Url) -> Result<Option<Vec<u8>>, reqwest::Error> {
+        let response = self.http.get(url).send().await?.error_for_status()?;
+        read_limited(response, MAX_IMAGE_BYTES).await
     }
 
     fn path(&self, game: Game, character_id: u32) -> PathBuf {
@@ -355,8 +369,14 @@ mod tests {
                 // 除了这些，任何凭证与设备标识都不应出现。
                 assert_eq!(headers, ["accept", "accept-encoding", "host", "user-agent"]);
                 let path = request.split(' ').nth(1).unwrap().to_owned();
+                if let Some(size) = path.strip_prefix("/chunks/") {
+                    let size = size.parse::<usize>().unwrap();
+                    sender.send(path).unwrap();
+                    let _ = chunked_response(stream.get_mut(), size);
+                    continue;
+                }
                 let (status, body): (_, &[u8]) = match path.as_str() {
-                    "/missing.png" => ("404 Not Found", b""),
+                    "/missing.png" | "/missing.png?key=SECRET" => ("404 Not Found", b""),
                     "/page.png" => ("200 OK", b"<html></html>"),
                     "/redirect.png" => ("302 Found\r\nLocation: /target.png", b""),
                     "/index" => ("200 OK", index.as_bytes()),
@@ -374,6 +394,75 @@ mod tests {
             }
         });
         (origin, receiver)
+    }
+
+    // 不声明长度，覆盖仅靠 Content-Length 无法防护的响应。
+    fn chunked_response(out: &mut impl Write, mut size: usize) -> io::Result<()> {
+        write!(
+            out,
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )?;
+        let block = [b' '; 16384];
+        while size > 0 {
+            let n = size.min(block.len());
+            write!(out, "{n:x}\r\n")?;
+            out.write_all(&block[..n])?;
+            out.write_all(b"\r\n")?;
+            size -= n;
+        }
+        out.write_all(b"0\r\n\r\n")
+    }
+
+    #[tokio::test]
+    async fn chunked_images_and_api_responses_have_separate_limits() {
+        let (origin, _requests) = image_server(json!({}));
+        let cache = TempCache::new();
+        let url = |size: usize| Url::parse(&format!("{origin}/chunks/{size}")).unwrap();
+        let exact = cache.0.download(url(10 * 1024 * 1024)).await.unwrap();
+        assert_eq!(exact.unwrap().len(), MAX_IMAGE_BYTES);
+        assert!(
+            cache
+                .0
+                .download(url(MAX_IMAGE_BYTES + 1))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let http = &cache.0.http;
+        let request = http.get(url(16 * 1024 * 1024 + 1)).build().unwrap();
+        let error = crate::fetcher::execute(http, request).await.unwrap_err();
+        assert!(matches!(error, FetchError::InvalidResponse(reason) if reason.contains("16 MiB")));
+    }
+
+    #[tokio::test]
+    async fn download_warnings_omit_urls_and_local_directories() {
+        let (origin, _requests) = image_server(json!({}));
+        let cache = TempCache::new();
+        fs::create_dir_all(&cache.0.dir).unwrap();
+        let log = cache.0.dir.join("warnings.txt");
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::sync::Mutex::new(fs::File::create(&log).unwrap()))
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        cache
+            .0
+            .download_missing_items(
+                Game::Genshin,
+                &[
+                    (1, format!("{origin}/missing.png?key=SECRET")),
+                    (2, "https://example.com/test.png?key=SECRET".to_owned()),
+                ],
+            )
+            .await;
+        drop(guard);
+        let warnings = fs::read_to_string(log).unwrap();
+        assert!(warnings.contains("1.png") && warnings.contains("404"));
+        assert!(warnings.contains("2.png") && warnings.contains("白名单"));
+        for private in ["SECRET", "://", "example.com", "127.0.0.1", "hoyo-box-"] {
+            assert!(!warnings.contains(private));
+        }
     }
 
     #[test]

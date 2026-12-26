@@ -42,9 +42,19 @@ fn resolve_root(exe_dir: &Path, app_data: Option<&Path>) -> Option<PathBuf> {
 }
 
 fn project_root(exe_dir: &Path) -> Option<&Path> {
-    exe_dir
-        .ancestors()
-        .find(|dir| dir.join("src-tauri/tauri.conf.json").is_file())
+    exe_dir.ancestors().find_map(|dir| {
+        if dir.file_name()? != "target" {
+            return None;
+        }
+        let root = dir.parent()?;
+        let file = std::fs::File::open(root.join("src-tauri/tauri.conf.json")).ok()?;
+        #[derive(serde::Deserialize)]
+        struct TauriConfig {
+            identifier: String,
+        }
+        let config: TauriConfig = serde_json::from_reader(io::BufReader::new(file)).ok()?;
+        (config.identifier == "local.hoyo-box-tracker").then_some(root)
+    })
 }
 
 #[cfg(test)]
@@ -106,12 +116,37 @@ mod tests {
     #[test]
     fn portable_marker_wins_over_an_enclosing_project() {
         let temp = TempDir::new();
-        fs::write(temp.dir("src-tauri").join("tauri.conf.json"), "{}").unwrap();
-        let exe_dir = temp.dir("dist-release/unpacked");
+        fs::write(
+            temp.dir("src-tauri").join("tauri.conf.json"),
+            r#"{"identifier":"local.hoyo-box-tracker"}"#,
+        )
+        .unwrap();
+        let exe_dir = temp.dir("target/release/unpacked");
         assert_eq!(resolve_root(&exe_dir, None), Some(temp.0.clone()));
 
         mark_portable(&exe_dir);
         assert_eq!(resolve_root(&exe_dir, None), Some(exe_dir));
+    }
+
+    #[test]
+    fn source_mode_requires_target_and_matching_identifier() {
+        let temp = TempDir::new();
+        let config = temp.dir("src-tauri").join("tauri.conf.json");
+        let target = temp.dir("target/x86_64-pc-windows-msvc/debug");
+        let fallback = Some(temp.0.join(APP_DATA_DIR));
+        for invalid in ["{", "{}", r#"{"identifier":"local.other"}"#] {
+            fs::write(&config, invalid).unwrap();
+            assert_eq!(resolve_root(&target, Some(&temp.0)), fallback);
+        }
+        fs::write(config, r#"{"identifier":"local.hoyo-box-tracker"}"#).unwrap();
+        assert_eq!(resolve_root(&target, None), Some(temp.0.clone()));
+        for outside in [
+            "dist-release/unpacked",
+            "target-other/debug",
+            "nested/target/debug",
+        ] {
+            assert_eq!(resolve_root(&temp.dir(outside), Some(&temp.0)), fallback);
+        }
     }
 
     #[test]

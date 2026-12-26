@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use crate::models::ItemIcon;
 pub use client::MysClient;
-pub(crate) use client::execute;
+pub(crate) use client::{execute, read_limited};
 pub use error::FetchError;
 pub(crate) use error::serialize_error;
 pub use gacha::{FetchedGacha, fetch_gacha_logs};

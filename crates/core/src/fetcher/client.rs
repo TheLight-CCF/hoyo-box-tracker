@@ -20,6 +20,9 @@ use super::{
 };
 use crate::config::Cookie;
 
+const MAX_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_MESSAGE_CHARS: usize = 200;
+
 const TOKEN_KEYS: [&str; 4] = ["ltoken_v2", "ltoken", "cookie_token_v2", "cookie_token"];
 const ACCOUNT_KEYS: [&str; 6] = [
     "ltuid_v2",
@@ -135,7 +138,9 @@ pub(super) async fn execute_with_headers(
     let response = http.execute(request).await?;
     let status = response.status();
     let headers = response.headers().clone();
-    let bytes = response.bytes().await?;
+    let bytes = read_limited(response, MAX_JSON_BYTES)
+        .await?
+        .ok_or_else(|| FetchError::InvalidResponse("响应超过 16 MiB".to_owned()))?;
     tracing::debug!(%path, %status, bytes = bytes.len(), "收到米游社响应");
 
     match parse_envelope(&bytes) {
@@ -144,6 +149,42 @@ pub(super) async fn execute_with_headers(
         _ if !status.is_success() => Err(FetchError::HttpStatus(status.as_u16())),
         result => Ok((headers, result?)),
     }
+}
+
+/// 按解压后的实际字节数限制响应；超限返回 None，不解析残缺内容。
+pub(crate) async fn read_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, reqwest::Error> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > limit as u64)
+    {
+        return Ok(None);
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.len() > limit - bytes.len() {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(Some(bytes))
+}
+
+fn clean_message(raw: &str) -> String {
+    let separator = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    let text = raw.trim_matches(|c: char| c.is_whitespace() || separator(c));
+    if text.is_empty() {
+        return "无附加信息".to_owned();
+    }
+    let mut chars = text.chars().map(|c| if separator(c) { ' ' } else { c });
+    let mut message: String = chars.by_ref().take(MAX_MESSAGE_CHARS).collect();
+    if chars.next().is_some() {
+        message.pop();
+        message.push('…');
+    }
+    message
 }
 
 /// 校验响应信封；`retcode != 0` 时归类为结构化错误。
@@ -160,10 +201,7 @@ fn parse_envelope(bytes: &[u8]) -> Result<Value, FetchError> {
     let status = Status::deserialize(&envelope)
         .map_err(|_| FetchError::InvalidResponse("缺少 retcode 字段".to_owned()))?;
     if status.retcode != 0 {
-        let message = status
-            .message
-            .filter(|message| !message.is_empty())
-            .unwrap_or_else(|| "无附加信息".to_owned());
+        let message = clean_message(status.message.as_deref().unwrap_or_default());
         return Err(FetchError::from_retcode(status.retcode, message));
     }
     if !envelope.get("data").is_some_and(Value::is_object) {
@@ -384,6 +422,20 @@ mod tests {
     fn cookie_header_is_marked_sensitive() {
         let headers = headers("ltuid_v2=1; ltoken_v2=top-secret").unwrap();
         assert!(!format!("{headers:?}").contains("top-secret"));
+    }
+
+    #[test]
+    fn api_messages_are_single_line_and_bounded_by_character_count() {
+        let body = json!({"retcode": -1, "message": " \r\n甲\t乙\0丙\u{2028}丁\u{2029} "});
+        let error = parse_envelope(body.to_string().as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("甲 乙 丙 丁"));
+        assert_eq!(clean_message("\0\r\n  "), "无附加信息");
+        let exact = "界".repeat(200);
+        assert_eq!(clean_message(&exact), exact);
+        assert_eq!(
+            clean_message(&"界".repeat(201)),
+            format!("{}…", "界".repeat(199))
+        );
     }
 
     #[test]
