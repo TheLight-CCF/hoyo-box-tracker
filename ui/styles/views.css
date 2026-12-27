@@ -71,6 +71,21 @@
   }
 }
 
+.box-export-actions {
+  display: flex;
+  gap: 6px;
+
+  .button {
+    gap: 5px;
+    padding-inline: 9px;
+  }
+
+  [data-busy="true"] {
+    cursor: progress;
+    color: var(--accent);
+  }
+}
+
 .count {
   margin-left: auto;
   color: var(--text-3);

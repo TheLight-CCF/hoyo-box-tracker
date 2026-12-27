@@ -1,6 +1,7 @@
 //! 暴露给前端的 IPC 命令。这里只解析参数、调用核心库并整理返回值。
 
 mod auth;
+mod box_image;
 mod gacha;
 mod icons;
 mod query;
@@ -37,6 +38,8 @@ pub fn register<R: Runtime>(builder: Builder<R>, state: AppState) -> Builder<R> 
             auth::remove_account,
             sync::sync_game,
             query::get_box,
+            box_image::save_box_image,
+            box_image::copy_box_image,
             query::get_character_detail,
             query::get_avatar,
             query::get_item_icon,

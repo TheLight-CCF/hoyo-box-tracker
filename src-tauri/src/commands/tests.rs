@@ -90,13 +90,26 @@ impl TestApp {
     }
 
     fn invoke_raw(&self, cmd: &str, args: Value) -> Result<InvokeResponseBody, Value> {
+        self.invoke_body(cmd, InvokeBody::Json(args), None)
+    }
+
+    fn invoke_body(
+        &self,
+        cmd: &str,
+        body: InvokeBody,
+        game: Option<&str>,
+    ) -> Result<InvokeResponseBody, Value> {
+        let mut headers = tauri::http::HeaderMap::new();
+        if let Some(game) = game {
+            headers.insert("x-game", game.parse().unwrap());
+        }
         let request = InvokeRequest {
             cmd: cmd.to_owned(),
             callback: CallbackFn(0),
             error: CallbackFn(1),
             url: "http://tauri.localhost".parse().unwrap(),
-            body: InvokeBody::Json(args),
-            headers: Default::default(),
+            body,
+            headers,
             invoke_key: INVOKE_KEY.to_owned(),
         };
         get_ipc_response(&self.window, request)
@@ -1427,4 +1440,21 @@ fn cache_cleanup_only_removes_known_image_files() {
     for file in keep {assert_eq!(fs::read(data.join(file)).unwrap(), b"test");}
     for file in images {assert!(!data.join(file).exists());}
     assert_eq!(app.ok("list_accounts", json!({}))["active_uid"], "1");
+}
+
+#[test]
+fn image_ipc_rejects_bad_requests_before_dialog_or_clipboard() {
+    let app = TestApp::new();
+    for (cmd, game, expected) in [
+        ("save_box_image", None, "INVALID_GAME"),
+        ("save_box_image", Some("other"), "INVALID_GAME"),
+        ("save_box_image", Some("genshin"), "INVALID_PNG"),
+        ("copy_box_image", None, "INVALID_PNG"),
+    ] {
+        let Err(error) = app.invoke_body(cmd, InvokeBody::Raw(b"fake".to_vec()), game) else {
+            panic!("无效图片应在调用系统服务之前被拒绝");
+        };
+        assert_eq!(error["code"], expected);
+    }
+    assert_eq!(app.error_code("copy_box_image", json!({})), "INVALID_PNG");
 }

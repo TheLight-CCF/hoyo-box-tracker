@@ -149,21 +149,25 @@ pub async fn save_ai_context<R: Runtime>(
 /// 只保留 ASCII 字母、数字与 `-`、`_`、`.`，因此不会带有路径。清理后没有剩余内容，或含有
 /// 9 位以上的连续数字（可能是 UID，日期只有 8 位）时，改用只含游戏名的默认名称。
 pub(super) fn export_file_name(requested: Option<&str>, game: Game) -> String {
+    suggested_name(requested, game, "json")
+}
+
+pub(super) fn suggested_name(requested: Option<&str>, game: Game, extension: &str) -> String {
     let name: String = requested
         .unwrap_or_default()
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
         .collect();
     let name = name.to_ascii_lowercase();
-    let stem = name.strip_suffix(".json").unwrap_or(&name);
+    let stem = name.strip_suffix(&format!(".{extension}")).unwrap_or(&name);
     let stem = stem.trim_matches('.');
     let may_contain_uid = stem
         .split(|ch: char| !ch.is_ascii_digit())
         .any(|digits| digits.len() >= 9);
     if stem.is_empty() || may_contain_uid {
-        return format!("hoyo-box-{}.json", game.as_str());
+        return format!("hoyo-box-{}.{extension}", game.as_str());
     }
-    format!("{stem}.json")
+    format!("{stem}.{extension}")
 }
 
 /// 以 UTF-8 写入，覆盖已有的文件：是否覆盖已由系统对话框向用户确认。

@@ -1,8 +1,11 @@
 // 角色列表：搜索、筛选与选择。筛选只切换卡片的显隐，不重建列表。
 
+import { renderBoxImage, localDate } from "./box-export.js";
 import { avatar, elementBadge, gem, rankPill } from "./components.js";
 import { h, icon, notice } from "./dom.js";
 import { GAMES, activePieces } from "./games.js";
+import { copyBoxImage, getAvatar, saveBoxImage } from "./ipc.js";
+import { toast } from "./toast.js";
 
 /** 按下与松开的距离超过该像素数时，视为拖选文字而不是点击。 */
 const DRAG_THRESHOLD = 4;
@@ -58,6 +61,51 @@ export function createBox(game, { onSelect }) {
   );
   const count = h("output", { class: "count" });
   const reset = h("button", { class: "link", onclick: () => clearFilters() }, "清除筛选");
+  let exporting = false;
+  const copy = h(
+    "button",
+    { class: "button", disabled: true, onclick: () => exportImage(true) },
+    icon("copy"),
+    "复制图片",
+  );
+  const save = h(
+    "button",
+    { class: "button", disabled: true, onclick: () => exportImage(false) },
+    icon("download"),
+    "导出图片",
+  );
+
+  function updateExportButtons(length) {
+    copy.disabled = save.disabled = exporting || length === 0;
+  }
+
+  async function exportImage(toClipboard) {
+    const characters = visible().map(({ character }) => character);
+    if (exporting || !characters.length) return;
+    exporting = true;
+    updateExportButtons(characters.length);
+    const button = toClipboard ? copy : save;
+    button.dataset.busy = true;
+    try {
+      const date = localDate(new Date());
+      const png = await renderBoxImage(game, characters, date, getAvatar);
+      if (toClipboard) {
+        await copyBoxImage(png);
+        toast("角色池图片已复制到剪贴板");
+      } else {
+        const name = "hoyo-box-" + game + "-" + date.replaceAll("-", "") + ".png";
+        const saved = await saveBoxImage(game, name, png);
+        if (saved !== null) toast("已保存 " + saved);
+      }
+    } catch (err) {
+      toast(err.message || "图片导出失败，请减少导出角色数量后重试", { error: true });
+    } finally {
+      exporting = false;
+      button.dataset.busy = false;
+      updateExportButtons(visible().length);
+    }
+  }
+
   const toolbar = h(
     "div",
     { class: "toolbar" },
@@ -67,6 +115,7 @@ export function createBox(game, { onSelect }) {
     h("label", { class: "sort", title: "排序方式，均由高到低" }, icon("sort"), sort),
     reset,
     count,
+    h("div", { class: "box-export-actions" }, copy, save),
   );
 
   function chip(field, value, label) {
@@ -101,6 +150,7 @@ export function createBox(game, { onSelect }) {
   function applyFilters() {
     for (const { character, card } of entries.values()) card.hidden = !matches(character);
     const shown = visible();
+    updateExportButtons(shown.length);
     const filtered = Boolean(search.value || chosen.element.size || chosen.rarity.size);
     count.value = filtered ? `${shown.length} / ${entries.size}` : `${entries.size} 名角色`;
     reset.hidden = !filtered;
@@ -281,6 +331,7 @@ export function createBox(game, { onSelect }) {
     showNotice(content) {
       entries.clear();
       selectedId = null;
+      updateExportButtons(0);
       toolbar.hidden = true;
       pane.replaceChildren(content);
     },

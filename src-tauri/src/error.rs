@@ -24,6 +24,14 @@ pub enum CommandError {
     Db(#[from] DbError),
     #[error(transparent)]
     Sync(#[from] SyncError),
+    #[error("图片不是有效的 PNG，请重新导出")]
+    InvalidPng,
+    #[error("图片超过 32 MiB 或像素尺寸限制，请减少导出角色数量")]
+    ImageTooLarge,
+    #[error("无法写入系统剪贴板，请重试或选择导出图片")]
+    Clipboard,
+    #[error("请选择以 .png 结尾的文件名")]
+    InvalidPngName,
     #[error("生成二维码图片失败：{0}")]
     QrImage(#[from] QrError),
     #[error("这次扫码登录已经结束，请重新获取二维码")]
@@ -53,6 +61,10 @@ impl CommandError {
             Self::Config(err) => err.code(),
             Self::Db(err) => err.code(),
             Self::Sync(err) => err.code(),
+            Self::InvalidPng => "INVALID_PNG",
+            Self::ImageTooLarge => "IMAGE_TOO_LARGE",
+            Self::Clipboard => "CLIPBOARD_ERROR",
+            Self::InvalidPngName => "INVALID_PNG_NAME",
             Self::QrImage(_) => "QR_IMAGE",
             Self::QrLoginNotFound => "QR_LOGIN_NOT_FOUND",
             Self::InvalidGame(_) => "INVALID_GAME",

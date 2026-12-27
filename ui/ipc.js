@@ -41,3 +41,8 @@ export const getSettings = () => invoke("get_settings");
 export const setCloseBehavior = (behavior) => invoke("set_close_behavior", { behavior });
 export const openDataDirectory = () => invoke("open_data_directory");
 export const clearImageCache = () => invoke("clear_image_cache");
+
+// 直接传 Uint8Array，避免高清图片展开为 JSON 数字数组。
+export const saveBoxImage = (game, defaultName, png) =>
+  invoke("save_box_image", png, { headers: { "x-game": game, "x-default-name": defaultName } });
+export const copyBoxImage = (png) => invoke("copy_box_image", png);

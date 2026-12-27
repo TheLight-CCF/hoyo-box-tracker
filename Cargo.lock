@@ -1297,6 +1297,7 @@ name = "hoyo-box-tracker"
 version = "0.2.1"
 dependencies = [
  "hoyo-box-core",
+ "png",
  "qrcode",
  "rfd",
  "serde",
@@ -1308,6 +1309,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows",
 ]
 
 [[package]]
