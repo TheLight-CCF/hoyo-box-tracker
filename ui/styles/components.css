@@ -147,6 +147,26 @@
     color: var(--text-2);
   }
 
+  > header:has(.effective-count) {
+    flex-wrap: wrap;
+    row-gap: 2px;
+
+    .piece {
+      order: 1;
+      flex-basis: 100%;
+    }
+  }
+
+  .effective-count {
+    margin-left: auto;
+    padding: 0 5px;
+    border-radius: 4px;
+    color: var(--accent);
+    background: var(--accent-soft);
+    white-space: nowrap;
+    font-size: 11px;
+  }
+
   &.empty {
     display: flex;
     align-items: center;
@@ -197,6 +217,14 @@
       text-align: right;
     }
   }
+
+  [data-effective="true"] {
+    color: var(--accent);
+    background: var(--accent-soft);
+    b { font-weight: 600; }
+  }
+
+  [data-effective="false"] { color: var(--text-3); }
 
   /* 一级：双暴（与星铁的速度） */
   [data-tier="1"] {

@@ -55,6 +55,13 @@ export const GAMES = {
     ],
     /** 初始词条在接口的 `times` 中计为几次。 */
     initialTimes: 0,
+    equipCritWeights: { 20: 2, 22: 1 },
+    panelSort: [20, 22, 28, 23, 2000, 2001],
+    effectiveOptions: [
+      [20, "暴击"], [22, "暴伤"], [6, "攻击%"], [3, "生命%"], [9, "防御%"],
+      [23, "充能"], [28, "精通"],
+    ],
+    defaultEffective: [20, 22],
     /** 列表卡片上的关键面板，每行三项。 */
     quickStats: [
       [2000, "生命"],
@@ -111,6 +118,13 @@ export const GAMES = {
       [27, 29, 31], // 固定生命 / 攻击 / 防御
     ],
     initialTimes: 1,
+    equipCritWeights: { 5: 2, 52: 2, 6: 1, 53: 1 },
+    panelSort: [4, 5, 6, 58, 1, 2],
+    effectiveOptions: [
+      [52, "暴击"], [53, "暴伤"], [51, "速度"], [33, "攻击%"], [32, "生命%"],
+      [34, "防御%"], [59, "击破"], [56, "命中"], [57, "抵抗"],
+    ],
+    defaultEffective: [52, 53, 51],
     quickStats: [
       [1, "生命"],
       [2, "攻击"],
@@ -131,6 +145,59 @@ export const GAMES = {
   },
 };
 
+function statValue(value) {
+  const decimal = String(value ?? "").replace(/[,，]/g, "").trim().replace(/[%％]$/, "").trim();
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(decimal)) return 0;
+  const number = Number(decimal);
+  return Number.isFinite(number) ? number : 0;
+}
+
+/** 百分比按面板显示的百分点计算。 */
+export function panelValue(panel, type) {
+  return statValue(panel?.find((stat) => stat.property_type === type)?.value);
+}
+
+/** 与 Rust 的 equip_crit_score 一致。累加装备词条后，四舍五入到一位小数。 */
+export function critScore(game, build) {
+  const { equipCritWeights, rings } = GAMES[game];
+  // 以百万分之一百分点为单位累加，避免浮点尾差影响四舍五入。
+  const scale = 1_000_000;
+  const round = (value) => Math.sign(value) * Math.round(Math.abs(value));
+  function points(stat) {
+    const weight = equipCritWeights[stat?.property_type];
+    return weight ? round(statValue(stat.value) * scale) * weight : 0;
+  }
+  let total = 0;
+  for (const { field } of rings) {
+    for (const equip of build[field] ?? []) {
+      total += points(equip.main_stat);
+      for (const stat of equip.sub_stats ?? []) {
+        if (!stat.is_preview) total += points(stat);
+      }
+    }
+  }
+  return Number.isFinite(total) ? round(total / (scale / 10)) / 10 : 0;
+}
+
+export function sortOptions(game) {
+  const { rank, quickStats, panelSort } = GAMES[game];
+  const labels = new Map(quickStats);
+  return [
+    ["level", "等级"], ["rank", rank.name], ["rarity", "星级"], ["crit", "双爆分"],
+    ...panelSort.map((type) => [String(type), labels.get(type)]),
+  ];
+}
+
+/** position 始终是后端返回的位置，连续更换排序项也能恢复原始顺序。 */
+export function compareCharacters(key) {
+  function value(character) {
+    if (key === "level" || key === "rank" || key === "rarity") return character[key];
+    if (key === "crit") return character.equip_crit_score ?? 0;
+    return panelValue(character.panel, Number(key));
+  }
+  return (a, b) => value(b.character) - value(a.character) || a.position - b.position;
+}
+
 /** 副词条的级别：1 为双暴等核心词条，2 为增益与百分比词条，3 为固定数值；未知属性为 0。 */
 export function substatTier(game, stat) {
   return GAMES[game].substatTiers.findIndex((types) => types.includes(stat.property_type)) + 1;
@@ -144,6 +211,51 @@ export function substatTier(game, stat) {
 export function upgradeCount(game, stat) {
   if (stat.is_preview) return 0;
   return Math.max(0, (stat.times ?? 0) - GAMES[game].initialTimes);
+}
+
+export function isEffective(stat, selected) {
+  return !stat.is_preview && selected.includes(stat.property_type);
+}
+
+export function effectiveCount(game, equip, selected = GAMES[game].defaultEffective) {
+  let count = 0;
+  for (const stat of equip?.sub_stats ?? []) {
+    if (isEffective(stat, selected)) count += 1 + upgradeCount(game, stat);
+  }
+  return count;
+}
+
+export function totalEffectiveCount(game, build, selected) {
+  let total = 0;
+  for (const { field } of GAMES[game].rings) {
+    for (const equip of build[field] ?? []) total += effectiveCount(game, equip, selected);
+  }
+  return total;
+}
+
+const effectiveKey = (game, id) => `effective-stats:${game}:${id}`;
+
+export function loadEffectiveStats(game, id) {
+  const { effectiveOptions, defaultEffective } = GAMES[game];
+  try {
+    const saved = JSON.parse(localStorage.getItem(effectiveKey(game, id)));
+    if (Array.isArray(saved) && new Set(saved).size === saved.length &&
+        saved.every((type) => effectiveOptions.some(([option]) => type === option))) {
+      return saved;
+    }
+  } catch {
+    // 存储不可用或 JSON 损坏时使用默认配置。
+  }
+  return [...defaultEffective];
+}
+
+export function saveEffectiveStats(game, id, selected) {
+  try {
+    localStorage.setItem(effectiveKey(game, id), JSON.stringify(selected));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

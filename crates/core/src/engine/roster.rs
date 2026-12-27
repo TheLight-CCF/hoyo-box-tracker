@@ -6,8 +6,8 @@ use serde::Serialize;
 
 use crate::models::{AccountSnapshot, BuildDetail, Character, Stat, Talent, WeaponInfo};
 
-/// 角色概要：不含装备的词条，装备只保留套装。完整内容见 [`Character`]。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// 角色概要包含面板、套装与装备双爆分。完整内容见 [`Character`]。
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CharacterSummary {
     pub id: u32,
     pub name: String,
@@ -23,6 +23,8 @@ pub struct CharacterSummary {
     pub sets: Vec<SetCount>,
     /// 已装备的圣遗物，或遗器与位面饰品的总件数。
     pub equip_count: usize,
+    /// 仅按已装备主词条和生效副词条计算，结果保留一位小数。
+    pub equip_crit_score: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -70,6 +72,38 @@ pub(super) fn set_counts(detail: &BuildDetail) -> Vec<SetCount> {
     sets
 }
 
+/// 与前端的 `critScore` 一致，以百万分之一百分点累加，最后舍入到一位小数。
+fn equip_crit_score(detail: &BuildDetail) -> f64 {
+    const SCALE: f64 = 1_000_000.0;
+    let points = |stat: &Stat| {
+        let weight = match (detail, stat.property_type) {
+            (BuildDetail::Genshin(_), 20) | (BuildDetail::StarRail(_), 5 | 52) => 2.0,
+            (BuildDetail::Genshin(_), 22) | (BuildDetail::StarRail(_), 6 | 53) => 1.0,
+            _ => return 0.0,
+        };
+        let value = stat.value.replace([',', '，'], "");
+        let decimal = value.trim();
+        let decimal = decimal.strip_suffix(['%', '％']).unwrap_or(decimal).trim();
+        match decimal.parse::<f64>() {
+            Ok(number) if number.is_finite() => (number * SCALE).round() * weight,
+            _ => 0.0,
+        }
+    };
+    let total: f64 = detail
+        .equips()
+        .flat_map(|equip| {
+            std::iter::once(&equip.main_stat)
+                .chain(equip.sub_stats.iter().filter(|stat| !stat.is_preview))
+        })
+        .map(points)
+        .sum();
+    if total.is_finite() {
+        (total / (SCALE / 10.0)).round() / 10.0
+    } else {
+        0.0
+    }
+}
+
 fn summary(character: &Character) -> CharacterSummary {
     CharacterSummary {
         id: character.id,
@@ -83,11 +117,13 @@ fn summary(character: &Character) -> CharacterSummary {
         panel: character.detail.panel().to_vec(),
         sets: set_counts(&character.detail),
         equip_count: character.detail.equips().count(),
+        equip_crit_score: equip_crit_score(&character.detail),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde::Deserialize;
     use serde_json::{Value, json};
 
     use super::{
@@ -97,6 +133,56 @@ mod tests {
 
     fn starrail(entries: Vec<Value>) -> AccountSnapshot {
         convert_starrail(&samples::starrail_raw(entries), samples::UID, 0).unwrap()
+    }
+
+    #[test]
+    fn roster_serializes_equipment_only_crit_score() {
+        #[derive(Deserialize)]
+        struct Case {
+            detail: BuildDetail,
+            weapon_info: WeaponInfo,
+            expected: f64,
+        }
+        let cases: Vec<Case> = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/equip-crit-score.json"
+        ))
+        .unwrap();
+        for case in cases {
+            let detail = case.detail;
+            let empty = match &detail {
+                BuildDetail::Genshin(build) => BuildDetail::Genshin(crate::models::GenshinBuild {
+                    panel: build.panel.clone(),
+                    ..Default::default()
+                }),
+                BuildDetail::StarRail(build) => {
+                    BuildDetail::StarRail(crate::models::StarRailBuild {
+                        panel: build.panel.clone(),
+                        ..Default::default()
+                    })
+                }
+            };
+            let mut character = Character {
+                id: 1,
+                name: "测试角色".to_owned(),
+                rarity: 5,
+                element: String::new(),
+                icon: String::new(),
+                level: 80,
+                rank: 6,
+                weapon_info: Some(case.weapon_info),
+                build_hash: String::new(),
+                detail,
+            };
+            let summarized = summary(&character);
+            let encoded = serde_json::to_value(&summarized).unwrap();
+            assert_eq!(encoded["equip_crit_score"], case.expected, "{character:?}");
+            character.weapon_info = None;
+            character.rank = 0;
+            character.level = 1;
+            assert_eq!(summary(&character).equip_crit_score, case.expected);
+            character.detail = empty;
+            assert_eq!(summary(&character).equip_crit_score, 0.0);
+        }
     }
 
     #[test]

@@ -429,6 +429,35 @@
   }
 }
 
+.build-summary {
+  display: grid;
+  gap: 7px;
+  margin-bottom: 12px;
+  padding: 7px 10px 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surface-2);
+
+  .build-totals {
+    display: flex;
+    align-items: baseline;
+    gap: 22px;
+    color: var(--text-2);
+    font-size: 12px;
+  }
+
+  b, output {
+    margin-left: 4px;
+    color: var(--accent);
+    font-size: 16px;
+    font-weight: 600;
+  }
+
+  .link { margin-left: auto; }
+  .chips { flex-wrap: wrap; }
+  .chip { flex: 1; padding-inline: 3px; white-space: nowrap; }
+}
+
 /* 两款游戏都是三列两行：原神五件圣遗物加套装概览，星铁外圈占两列、内圈占一列，中间以竖线分隔 */
 .rings {
   display: grid;

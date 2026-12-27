@@ -2,7 +2,10 @@
 
 import { avatar, elementBadge, equipCard, gem, rankPill, setBadge } from "./components.js";
 import { h, icon, notice } from "./dom.js";
-import { GAMES, activePieces, isZero, panelStats } from "./games.js";
+import {
+  GAMES, activePieces, critScore, isZero, loadEffectiveStats, panelStats,
+  saveEffectiveStats, totalEffectiveCount,
+} from "./games.js";
 import { getCharacterDetail } from "./ipc.js";
 
 /** `onStep(±1)` 切换到相邻的角色，`onClose` 在面板关闭后调用。 */
@@ -32,7 +35,7 @@ export function createInspector(game, { onStep, onClose }) {
       weaponRow(game, weapon_info),
       talentRow(game, build),
       panelGrid(game, build.panel),
-      equipSection(game, build, character.sets),
+      equipSection(game, build, character),
     );
   }
 
@@ -135,9 +138,59 @@ function panelGrid(game, panel) {
   );
 }
 
-function equipSection(game, build, sets) {
+function equipSection(game, build, { id, sets }) {
+  const { effectiveOptions, defaultEffective, equip, weapon } = GAMES[game];
+  let selected = loadEffectiveStats(game, id);
+  const total = h("output", { "aria-label": "总有效词条数" });
+  const grid = h("div", { class: "rings" });
+  const warning = h("small", { class: "muted", hidden: true }, "本地存储不可用，本次选择仅在当前详情生效。");
+  const chips = effectiveOptions.map(([type, label]) =>
+    h("button", {
+      class: "chip",
+      onclick: () => change(selected.includes(type)
+        ? selected.filter((item) => item !== type) : [...selected, type]),
+    }, label),
+  );
+
+  function change(next) {
+    selected = next;
+    warning.hidden = saveEffectiveStats(game, id, selected);
+    render();
+  }
+
+  function render() {
+    total.value = String(totalEffectiveCount(game, build, selected));
+    chips.forEach((chip, index) => {
+      chip.ariaPressed = String(selected.includes(effectiveOptions[index][0]));
+    });
+    grid.replaceChildren(...equipRings(game, build, sets, selected));
+  }
+
+  render();
+  return h("section", {},
+    h("div", { class: "build-summary" },
+      h("div", { class: "build-totals" },
+        h(
+          "span",
+          { title: `暴击率 × 2 + 暴击伤害，仅统计装备主词条与已激活副词条，不含角色与${weapon}` },
+          `${equip}双爆分 `,
+          h("b", {}, critScore(game, build).toFixed(1)),
+        ),
+        h("span", { title: "每条已生效的选中副词条计 1 次，每次强化再计 1 次" }, "总有效词条数 ", total),
+        h("button", { class: "link", onclick: () => change([...defaultEffective]) }, "恢复默认"),
+      ),
+      h("div", { class: "chips", role: "group", "aria-label": "有效副词条" }, chips),
+      warning,
+    ),
+    grid,
+    GAMES[game].rings.some(({ field }) => build[field].length) &&
+      h("p", { class: "legend" }, "有效词条数包含初始词条与强化次数，↑ 表示强化次数"),
+  );
+}
+
+function equipRings(game, build, sets, selected) {
   const { rings } = GAMES[game];
-  const sections = rings.map(({ field, title, slots, setTileAfter }) => {
+  return rings.map(({ field, title, slots, setTileAfter }) => {
     const equips = build[field];
     const own = sets.filter((set) => equips.some((equip) => belongsTo(equip, set)));
     const cards = slots.map((pos) =>
@@ -145,6 +198,7 @@ function equipSection(game, build, sets) {
         game,
         pos,
         equips.find((equip) => equip.pos === pos),
+        selected,
       ),
     );
     if (setTileAfter) cards.splice(setTileAfter, 0, setTile(own, equips.length));
@@ -155,13 +209,6 @@ function equipSection(game, build, sets) {
       cards,
     );
   });
-  const equipped = rings.some(({ field }) => build[field].length > 0);
-  return h(
-    "section",
-    {},
-    h("div", { class: "rings" }, sections),
-    equipped && h("p", { class: "legend" }, "↑ 后的数字是强化次数，不含初始词条"),
-  );
 }
 
 /** 星铁接口不返回套装，后端以部件名的前缀代表。 */

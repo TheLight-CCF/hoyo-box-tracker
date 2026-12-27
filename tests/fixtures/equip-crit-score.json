@@ -1,0 +1,85 @@
+[
+  {
+    "expected": 74.8,
+    "weapon_info": {
+      "name": "测试武器",
+      "stats": [{ "property_type": 22, "value": "88.2%" }]
+    },
+    "detail": {
+      "game": "genshin",
+      "panel": [
+        { "property_type": 20, "value": "89.1%" },
+        { "property_type": 22, "value": "200.0%" }
+      ],
+      "artifacts": [
+        {
+          "pos": 1,
+          "main_stat": { "property_type": 2, "value": "4,780" },
+          "sub_stats": [
+            { "property_type": 20, "value": "3.15%" },
+            { "property_type": 22, "value": "0.05%" },
+            { "property_type": 20, "value": "–" }
+          ]
+        },
+        {
+          "pos": 5,
+          "main_stat": { "property_type": 20, "value": "31.1%" },
+          "sub_stats": [
+            { "property_type": 22, "value": "6.2%" },
+            { "property_type": 22, "value": "30.0%", "is_preview": true },
+            { "property_type": 6, "value": "4.1%" }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "expected": 89.5,
+    "weapon_info": {
+      "name": "测试光锥",
+      "stats": [{ "property_type": 5, "value": "18.0%" }]
+    },
+    "detail": {
+      "game": "starrail",
+      "panel": [
+        { "property_type": 5, "value": "85.2%" },
+        { "property_type": 6, "value": "191.0%" }
+      ],
+      "relics": [
+        {
+          "pos": 3,
+          "main_stat": { "property_type": 6, "value": "64.8%" },
+          "sub_stats": [
+            { "property_type": 52, "value": " 3.2％ " },
+            { "property_type": 53, "value": "17.5%", "is_preview": true }
+          ]
+        }
+      ],
+      "ornaments": [
+        {
+          "pos": 5,
+          "main_stat": { "property_type": 32, "value": "43.2%" },
+          "sub_stats": [
+            { "property_type": 53, "value": "13.2%" },
+            { "property_type": 5, "value": "2.55%" },
+            { "property_type": 22, "value": "53.0%" }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "expected": 75.0,
+    "weapon_info": {},
+    "detail": {
+      "game": "starrail",
+      "relics": [
+        {
+          "pos": 3,
+          "main_stat": { "property_type": 5, "value": "32.4%" },
+          "sub_stats": [{ "property_type": 53, "value": "10.2%" }]
+        }
+      ]
+    }
+  }
+]

@@ -1,7 +1,7 @@
 // 列表、详情与变更记录共用的小组件。
 
 import { h } from "./dom.js";
-import { GAMES, activePieces, substatTier, upgradeCount } from "./games.js";
+import { GAMES, activePieces, effectiveCount, isEffective, substatTier, upgradeCount } from "./games.js";
 import { getAvatar, getItemIcon } from "./ipc.js";
 
 const READERS = { avatar: getAvatar, item: getItemIcon };
@@ -68,7 +68,7 @@ export function setBadge({ name, count }) {
 }
 
 /** 一件圣遗物、遗器或位面饰品。`equip` 为空时表示该部位未装备。 */
-export function equipCard(game, pos, equip) {
+export function equipCard(game, pos, equip, selected) {
   const [slot, slotName] = GAMES[game].slots[pos - 1];
   const tag = h("span", { class: "slot", title: slotName }, slot);
   if (!equip) return h("article", { class: "equip empty" }, tag, "未装备");
@@ -82,6 +82,7 @@ export function equipCard(game, pos, equip) {
       h("span", { class: "piece" }, equip.set?.name ?? equip.name),
       gem(equip.rarity),
       h("span", { class: "level" }, `+${equip.level}`),
+      selected && h("span", { class: "effective-count" }, `${effectiveCount(game, equip, selected)} 词条`),
     ),
     h(
       "p",
@@ -92,12 +93,12 @@ export function equipCard(game, pos, equip) {
     h(
       "ul",
       {},
-      equip.sub_stats.map((stat) => substat(game, stat)),
+      equip.sub_stats.map((stat) => substat(game, stat, selected)),
     ),
   );
 }
 
-function substat(game, stat) {
+function substat(game, stat, selected) {
   if (stat.is_preview) {
     return h(
       "li",
@@ -109,7 +110,9 @@ function substat(game, stat) {
   const upgrades = upgradeCount(game, stat);
   return h(
     "li",
-    { "data-tier": substatTier(game, stat) },
+    selected
+      ? { "data-effective": String(isEffective(stat, selected)) }
+      : { "data-tier": substatTier(game, stat) },
     h("span", {}, stat.name),
     h("b", {}, stat.value),
     upgrades > 0 && h("i", { title: `强化过 ${upgrades} 次，不含初始词条` }, `↑${upgrades}`),

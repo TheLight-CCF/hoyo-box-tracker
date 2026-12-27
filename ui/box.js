@@ -3,7 +3,7 @@
 import { renderBoxImage, localDate } from "./box-export.js";
 import { avatar, elementBadge, gem, rankPill } from "./components.js";
 import { h, icon, notice } from "./dom.js";
-import { GAMES, activePieces } from "./games.js";
+import { GAMES, activePieces, compareCharacters, sortOptions } from "./games.js";
 import { copyBoxImage, getAvatar, saveBoxImage } from "./ipc.js";
 import { toast } from "./toast.js";
 
@@ -16,16 +16,9 @@ const MARQUEE_MIN_SECONDS = 1.6;
 /** 单程中实际移动的时间占比，其余是两端的停顿，与 views.css 的 marquee 动画一致。 */
 const MARQUEE_MOVING = 0.7;
 
-/** 可选的排序依据，均由高到低。后端给出的顺序依次按等级、星级、命座 / 星魂，相同时也以此为准。 */
-const SORT_KEYS = {
-  level: () => 0,
-  rank: ({ rank }) => rank,
-  rarity: ({ rarity }) => rarity,
-};
-
 /** `onSelect` 在选中角色时调用，参数为角色概要。 */
 export function createBox(game, { onSelect }) {
-  const { weapon, elements, rank } = GAMES[game];
+  const { weapon, elements } = GAMES[game];
   const chosen = { element: new Set(), rarity: new Set() };
   /** 角色 ID → `{ character, card, position }`，按当前的排序排列，`position` 是后端给出的位置。 */
   const entries = new Map();
@@ -55,9 +48,7 @@ export function createBox(game, { onSelect }) {
   const sort = h(
     "select",
     { "aria-label": "排序", onchange: () => sortChanged() },
-    h("option", { value: "level" }, "等级"),
-    h("option", { value: "rank" }, rank.name),
-    h("option", { value: "rarity" }, "星级"),
+    sortOptions(game).map(([value, label]) => h("option", { value }, label)),
   );
   const count = h("output", { class: "count" });
   const reset = h("button", { class: "link", onclick: () => clearFilters() }, "清除筛选");
@@ -175,13 +166,10 @@ export function createBox(game, { onSelect }) {
 
   /** 按选定的依据重新排列卡片，不重建它们。 */
   function applySort() {
-    const key = SORT_KEYS[sort.value];
-    const sorted = [...entries].sort(
-      ([, a], [, b]) => key(b.character) - key(a.character) || a.position - b.position,
-    );
+    const sorted = [...entries.values()].sort(compareCharacters(sort.value));
     entries.clear();
-    for (const [id, entry] of sorted) entries.set(id, entry);
-    grid.replaceChildren(...sorted.map(([, { card }]) => card));
+    for (const entry of sorted) entries.set(entry.character.id, entry);
+    grid.replaceChildren(...sorted.map(({ card }) => card));
   }
 
   function sortChanged() {

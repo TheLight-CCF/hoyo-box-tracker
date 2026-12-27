@@ -7,10 +7,18 @@ import { test } from "node:test";
 import {
   GAMES,
   activePieces,
+  compareCharacters,
+  critScore,
+  effectiveCount,
+  loadEffectiveStats,
   luckLevel,
   panelStats,
+  panelValue,
+  saveEffectiveStats,
   shortSetName,
+  sortOptions,
   substatTier,
+  totalEffectiveCount,
   upgradeCount,
 } from "../../ui/games.js";
 
@@ -82,6 +90,97 @@ for (const game of Object.keys(GAMES)) {
     }
   });
 }
+
+const stat = (property_type, value) => ({ property_type, value });
+
+test("面板排序仍能解析百分比、分组数字和小数", () => {
+  assert.equal(panelValue([stat(5, "65.2％")], 5), 65.2);
+  assert.equal(panelValue([stat(2000, " 23,456 ")], 2000), 23456);
+  assert.equal(panelValue([stat(4, "134.6")], 4), 134.6);
+  assert.equal(panelValue([stat(5, "–")], 5), 0);
+  assert.equal(panelValue([], 5), 0);
+});
+
+test("双爆分只计入装备主词条与非预览副词条，与 Rust 摘要一致", () => {
+  const cases = JSON.parse(readFileSync(new URL("../fixtures/equip-crit-score.json", import.meta.url), "utf8"));
+  for (const { detail, weapon_info, expected } of cases) {
+    const { game, panel } = detail;
+    assert.equal(critScore(game, { ...detail, weapon_info }), expected);
+    assert.equal(critScore(game, { ...detail, panel: [], weapon_info: null }), expected);
+    assert.equal(critScore(game, { panel, weapon_info }), 0);
+  }
+});
+
+test("双游初始副词条和强化折算一致，预览与固定值不计入默认选择", () => {
+  const flower = { sub_stats: [
+    { property_type: 20, times: 2 }, { property_type: 22, times: 0 },
+    { property_type: 5, times: 1 }, { property_type: 6, times: 1 },
+  ] };
+  const head = { sub_stats: [
+    { property_type: 52, times: 3 }, { property_type: 53, times: 1 },
+    { property_type: 51, times: 3, is_preview: true }, { property_type: 29, times: 2 },
+  ] };
+  assert.equal(effectiveCount("genshin", flower), 4);
+  assert.equal(effectiveCount("starrail", head), 4);
+  assert.equal(effectiveCount("genshin", flower, [6]), 2);
+  assert.equal(effectiveCount("starrail", head, [51]), 0);
+  assert.equal(effectiveCount("genshin", flower, []), 0);
+  assert.equal(effectiveCount("genshin", { sub_stats: [{ property_type: 20 }] }), 1);
+  assert.equal(totalEffectiveCount("genshin", { artifacts: [flower] }, [20, 6]), 5);
+  const rope = { sub_stats: [{ property_type: 51, times: 2 }, { property_type: 59, times: 3 }] };
+  const build = { relics: [head], ornaments: [rope] };
+  assert.equal(totalEffectiveCount("starrail", build), 6);
+  assert.equal(totalEffectiveCount("starrail", build, [59]), 3);
+  assert.equal(totalEffectiveCount("starrail", {}), 0);
+});
+
+test("有效词条按游戏和角色隔离，允许清空，损坏数据与存储异常回退默认值", (t) => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "localStorage", original);
+    else delete globalThis.localStorage;
+  });
+  const values = new Map();
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: (key) => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+  } });
+  assert.equal(saveEffectiveStats("genshin", 1, [3, 23]), true);
+  assert.deepEqual(loadEffectiveStats("genshin", 1), [3, 23]);
+  assert.deepEqual(loadEffectiveStats("genshin", 2), [20, 22]);
+  assert.deepEqual(loadEffectiveStats("starrail", 1), [52, 53, 51]);
+  saveEffectiveStats("genshin", 1, []);
+  assert.deepEqual(loadEffectiveStats("genshin", 1), []);
+  const [key] = values.keys();
+  for (const bad of ["{", "{}", "[20,20]", "[20,5]", '["22"]', "[52]"]) {
+    values.set(key, bad);
+    assert.deepEqual(loadEffectiveStats("genshin", 1), [20, 22]);
+  }
+  Object.defineProperty(globalThis, "localStorage", { get() { throw new Error("禁用存储"); } });
+  assert.deepEqual(loadEffectiveStats("starrail", 1), [52, 53, 51]);
+  assert.equal(saveEffectiveStats("starrail", 1, [51]), false);
+});
+
+test("进阶排序按游戏展示，降序排列，连续切换时同分恢复后端顺序", () => {
+  for (const [game, labels] of [
+    ["genshin", "等级 命座 星级 双爆分 暴击 暴伤 精通 充能 生命 攻击"],
+    ["starrail", "等级 星魂 星级 双爆分 速度 暴击 暴伤 击破 生命 攻击"],
+  ]) {
+    const options = sortOptions(game);
+    assert.equal(options.map(([, label]) => label).join(" "), labels);
+    const rate = options.find(([, label]) => label === "暴击")[0];
+    const rows = [[60, 50], [75, 50], [70, 30], [99, undefined]].map(
+      ([value, equip_crit_score], position) => ({
+        character: { panel: [stat(Number(rate), `${value}%`)], equip_crit_score },
+        position,
+      }),
+    );
+    const order = (key) => rows.sort(compareCharacters(key)).map((row) => row.position);
+    assert.deepEqual(order(rate), [3, 1, 2, 0]);
+    assert.deepEqual(order("crit"), [0, 1, 2, 3]);
+    assert.deepEqual(order(options.at(-1)[0]), [0, 1, 2, 3]);
+  }
+});
 
 test("同样强化过两次的词条，两款游戏得到相同的次数", () => {
   assert.equal(upgradeCount("genshin", { times: 2 }), 2);
