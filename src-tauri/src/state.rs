@@ -21,6 +21,8 @@ use crate::{cooldown::CooldownLock, error::CommandResult};
 pub struct AppState {
     pub settings: crate::settings::Settings,
     pub auth: MhyAuth,
+    /// 同步可并行，切号和登录写入期间独占，双游同步全程保留选择。
+    pub selection: tauri::async_runtime::RwLock<()>,
     pub avatars: AvatarCache,
     /// 角色同步的冷却。
     pub cooldown: CooldownLock,
@@ -49,6 +51,7 @@ impl AppState {
         Ok(Self {
             settings: crate::settings::Settings::new(root, mode),
             auth: MhyAuth::new(store)?,
+            selection: Default::default(),
             avatars: AvatarCache::new(root.join(DEFAULT_AVATAR_DIR))?,
             cooldown: CooldownLock::default(),
             gacha_cooldown: CooldownLock::default(),
@@ -176,9 +179,10 @@ pub fn local_uid(db: &Database, auth: &AuthStatus, game: Game) -> Result<Option<
 
 /// 扫码账号用通行证 UID，手动 Cookie 用游戏 UID，未登录的缓存同步共用空键。
 pub fn cooldown_uid(auth: &AuthStatus, game: Game) -> &str {
-    auth.account
-        .as_ref()
-        .map(|a| a.uid.as_str())
+    auth.active_by_game
+        .get(game.as_str())
+        .map(String::as_str)
+        .or_else(|| auth.account.as_ref().map(|a| a.uid.as_str()))
         .or_else(|| auth.uid(game))
         .unwrap_or_default()
 }

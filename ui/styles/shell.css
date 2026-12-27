@@ -178,11 +178,38 @@ body {
   }
 
   .identity-line {
+    anchor-name: --identity;
     display: flex;
-    gap: 12px;
+    align-items: center;
+    gap: 9px;
+    min-width: 0;
     margin-right: auto;
     color: var(--text-2);
     white-space: nowrap;
+    padding: 6px 8px;
+    border-radius: 6px;
+
+    span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    &:enabled:hover,
+    body:has(#game-accounts:popover-open) & {
+      background: var(--surface-3);
+      color: var(--text);
+    }
+
+    &.multiple::after {
+      content: "";
+      flex: none;
+      width: 6px;
+      height: 6px;
+      margin: 0 3px 3px;
+      border: solid currentColor;
+      border-width: 0 1.5px 1.5px 0;
+      rotate: 45deg;
+    }
   }
 
   #sync-time {
@@ -315,6 +342,14 @@ main {
     justify-content: flex-end;
     gap: 8px;
   }
+}
+
+#game-accounts {
+  position-anchor: --identity;
+  inset: 48px auto auto calc(var(--rail-width) + 70px);
+  left: anchor(left);
+  top: calc(anchor(bottom) + 6px);
+  max-height: calc(100vh - 64px);
 }
 
 dialog {

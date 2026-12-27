@@ -45,6 +45,7 @@ pub enum SyncResult {
 /// 另一款，错误记录在它自己的结果中。
 #[tauri::command]
 pub async fn sync_game(state: State<'_, AppState>, game: String) -> CommandResult<Vec<SyncReport>> {
+    let _selection = state.selection.read().await;
     if game != "all" {
         let game = parse_game(&game)?;
         let result = sync_online(&state, game).await?;

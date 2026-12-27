@@ -78,7 +78,7 @@ pub async fn fetch_snapshot(
     env_file: EnvSource<'_>,
     game: Game,
 ) -> Result<AccountSnapshot, SyncError> {
-    let mut config = AppConfig::load_from(auth.store(), env_file)?;
+    let mut config = AppConfig::for_game(auth.store(), env_file, game)?;
     let uid = config
         .uid(game)
         .ok_or(SyncError::NoGameRole(game))?
@@ -248,7 +248,7 @@ fn starrail_login(
     auth: &MhyAuth,
     env_file: EnvSource<'_>,
 ) -> Result<(Cookie, GameRole), SyncError> {
-    let config = AppConfig::load_from(auth.store(), env_file)?;
+    let config = AppConfig::for_game(auth.store(), env_file, Game::StarRail)?;
     let role = config.role(Game::StarRail);
     let role = role.ok_or(SyncError::NoGameRole(Game::StarRail))?;
     Ok((config.cookie, role))
@@ -259,7 +259,7 @@ fn starrail_login(
 /// 换取访问凭证需要扫码登录保存的 stoken。`.env` 中的 Cookie 不含它，也不能与已保存的账号混用，
 /// 因此设置了 `MYS_COOKIE` 时视为缺少 stoken。
 fn gacha_uid(auth: &MhyAuth, env_file: EnvSource<'_>, game: Game) -> Result<String, SyncError> {
-    let config = AppConfig::load_from(auth.store(), env_file)?;
+    let config = AppConfig::for_game(auth.store(), env_file, game)?;
     if !config.account.as_ref().is_some_and(|it| it.has_stoken) {
         return Err(AuthError::NoStoken.into());
     }
@@ -522,6 +522,30 @@ mod tests {
             code(GachaSyncMode::Cache, log_root).await,
             "GAME_CACHE_NOT_FOUND"
         );
+    }
+
+    #[test]
+    fn game_configs_pair_each_cookie_with_its_own_role() {
+        let temp = TempStore::new();
+        let auth = MhyAuth::new(crate::auth::CredentialStore::new(temp.path())).unwrap();
+        let path = temp.path().with_file_name(".env");
+        let source = EnvSource::Isolated(&path);
+        let mut other = account("2");
+        other.game_roles[1].game_uid = "500000009".into();
+        other.game_roles[2].game_uid = "100000009".into();
+        temp.write_accounts(&[account("1"), other]);
+        auth.store().switch_game_account(Game::Genshin, "2").unwrap();
+        let config = AppConfig::for_game(auth.store(), source, Game::Genshin).unwrap();
+        assert_eq!(config.cookie.get("account_id_v2"), Some("2"));
+        assert_eq!(config.device_account.as_deref(), Some("2"));
+        assert_eq!(gacha_uid(&auth, source, Game::Genshin).unwrap(), "500000009");
+        let (cookie, role) = starrail_login(&auth, source).unwrap();
+        assert_eq!(cookie.get("account_id_v2"), Some("1"));
+        assert_eq!(role.game_uid, "100000002");
+        auth.store().switch_game_account(Game::StarRail, "2").unwrap();
+        let (cookie, role) = starrail_login(&auth, source).unwrap();
+        assert_eq!(cookie.get("account_id_v2"), Some("2"));
+        assert_eq!(role.game_uid, "100000009");
     }
 
     #[test]

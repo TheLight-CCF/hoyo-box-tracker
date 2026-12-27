@@ -1,4 +1,5 @@
 import { h } from "./dom.js";
+import { GAMES } from "./games.js";
 import * as backend from "./ipc.js";
 import { toast } from "./toast.js";
 
@@ -23,8 +24,9 @@ function stats({ files, bytes }) {
   return `${files} 个文件 · ${size}`;
 }
 
-export function createSettings({ login, change, manage, usesEnvCookie }) {
+export function createSettings({ login, change, manage, usesEnvCookie, currentGame, isSyncing }) {
   const panel = document.querySelector("#account");
+  const gamePanel = document.querySelector("#game-accounts");
   const list = h("div");
   const data = h("section");
   const version = h("span", { class: "muted" });
@@ -63,12 +65,29 @@ export function createSettings({ login, change, manage, usesEnvCookie }) {
     dialog.showModal();
   }
 
-  function row(account, active, quick) {
+  function gameRow(account, game, active) {
+    const { uid, note, name } = account;
+    const biz = game === "genshin" ? "hk4e_cn" : "hkrpg_cn";
+    // 与后端一致，优先选中角色，其次等级最高，同分取最后一个。
+    const role = account.game_roles.filter((r) => r.game_biz === biz)
+      .sort((a, b) => Number(a.is_chosen) - Number(b.is_chosen) || a.level - b.level).at(-1);
+    const detail = role
+      ? [note && role.nickname, role.region_name, "UID " + role.game_uid]
+      : ["未绑定角色", "通行证 " + uid];
+    return h("button", {
+      class: "quick-account", disabled: active || usesEnvCookie() || isSyncing(),
+      onclick: () => change(() => backend.switchAccount(uid, game), game),
+    }, h("strong", {}, note || role?.nickname || name || uid),
+    active && h("span", { class: "active-tag" }, "当前"),
+    muted(detail.filter(Boolean).join(" · ")));
+  }
+
+  function row(account, active, quick, selected) {
     const { name, uid, mid, note } = account;
     const select = () => change(() => backend.switchAccount(uid));
-    const badge = active && h("span", { class: "active-tag" }, "当前");
+    const badge = selected && h("span", { class: "active-tag" }, selected);
     if (quick) {
-      return h("button", { class: "quick-account", disabled: active || usesEnvCookie(), onclick: select },
+      return h("button", { class: "quick-account", disabled: active || usesEnvCookie() || isSyncing(), onclick: select },
         h("strong", {}, note || name || uid), badge,
         muted([note && name, `通行证 ${uid}`].filter(Boolean).join(" · ")),
       );
@@ -94,25 +113,34 @@ export function createSettings({ login, change, manage, usesEnvCookie }) {
         muted(`通行证 ${uid} · MID ${mid || "–"}`), summary(account)),
       h("div", { class: "account-actions" },
         input, save,
-        !active && !usesEnvCookie() && button("切换", select),
+        !active && !usesEnvCookie() && button("双游切换", select),
         button("移除", () => confirmLogout(account), "danger")),
     );
   }
 
-  async function accounts(quick = false) {
-    const target = quick ? panel : list;
+  async function accounts(target = list) {
+    const quick = target !== list;
+    const game = target === gamePanel ? currentGame() : null;
     target.replaceChildren(muted("读取中…"));
     let rows;
     try {
-      const { accounts, active_uid } = await backend.listAccounts();
-      rows = accounts.map((a) => row(a, a.uid === active_uid, quick));
+      const { accounts, active_uid, active_by_game = {} } = await backend.listAccounts();
+      if (game && game !== currentGame()) return;
+      rows = accounts.map((account) => {
+        const selected = (key) => (active_by_game[key] ?? active_uid) === account.uid;
+        if (game) return gameRow(account, game, selected(game));
+        const names = Object.keys(GAMES).filter(selected);
+        const active = account.uid === active_uid && names.length === Object.keys(GAMES).length;
+        const label = active ? "当前" : names.map((key) => GAMES[key].name).join(" · ");
+        return row(account, active, quick, label);
+      });
       if (!rows.length) rows.push(muted("尚未保存账号"));
     } catch (err) {
       rows = [muted(err.message)];
     }
     if (usesEnvCookie()) rows.unshift(muted("当前使用 .env 中的 Cookie，清空 MYS_COOKIE 后才能使用扫码账号。"));
     if (quick) {
-      rows.unshift(h("h2", {}, "米游社账号"));
+      rows.unshift(h("h2", {}, game ? GAMES[game].name + " · 切换账号" : "米游社账号 · 双游切换"));
       rows.push(h("footer", {}, button("管理账号", manage), add()));
     }
     target.replaceChildren(...rows);
@@ -163,8 +191,10 @@ export function createSettings({ login, change, manage, usesEnvCookie }) {
     }
   }
 
-  panel.addEventListener("beforetoggle", (event) => {
-    if (event.newState === "open") accounts(true);
-  });
+  for (const target of [panel, gamePanel]) {
+    target.addEventListener("beforetoggle", (event) => {
+      if (event.newState === "open") accounts(target);
+    });
+  }
   return { element, load: () => Promise.all([accounts(), loadData()]), confirmLogout: () => confirmLogout() };
 }

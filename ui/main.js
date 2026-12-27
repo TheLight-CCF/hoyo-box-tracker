@@ -23,6 +23,7 @@ const LOGIN_ERRORS = [
 
 /** 供各工作区使用的登录状态与操作。 */
 const session = {
+  syncChanged: renderIdentityState,
   isLoggedOut: () => isLoggedOut(),
   logIn: () => startLogin(),
   canFixByLogin: (code) => LOGIN_ERRORS.includes(code) && !usesEnvCookie(),
@@ -32,20 +33,24 @@ const workspaces = {};
 const settings = createSettings({
   login: startLogin,
   change: changeAccount,
+  currentGame: () => game,
+  isSyncing,
   manage: () => navigate({ view: "settings" }),
   usesEnvCookie,
 });
 let changingAccount = false;
 let generation = 0;
 
-function resetWorkspaces() {
+function resetWorkspaces(names = NAMES) {
   generation++;
-  for (const name of NAMES) {
+  for (const name of names) {
     delete localUids[name];
     delete cooldownEnds[name];
+    const previous = workspaces[name];
     workspaces[name] = createWorkspace(name, session);
+    if (previous) previous.element.replaceWith(workspaces[name].element);
+    else $("main").append(workspaces[name].element);
   }
-  $("main").replaceChildren(settings.element, ...NAMES.map((name) => workspaces[name].element));
 }
 /** 各游戏本地数据所属的 UID。退出登录后仍会展示最近同步过的账号。 */
 const localUids = {};
@@ -62,6 +67,7 @@ let view = "box";
 
 function navigate(target) {
   $("#account").hidePopover();
+  $("#game-accounts").hidePopover();
   if (view === "settings" && !target.view && target.game) target.view = "box";
   ({ game, view } = { game, view, ...target });
   localStorage.setItem(LAST_GAME, game);
@@ -103,12 +109,30 @@ function renderCommandBar() {
   const uid = localUids[game] ?? role?.game_uid;
   $("#game-name").textContent = GAMES[game].name;
   $("#identity").replaceChildren(
-    ...[role?.nickname, uid && `UID ${uid}`, role?.region_name]
+    ...[role?.nickname, uid ? `UID ${uid}` : identityFallback(), role?.region_name,
+      usesEnvCookie() && ".env 覆盖"]
       .filter(Boolean)
       .map((text) => h("span", {}, text)),
   );
   $("#sync-time").textContent = status ? describeSyncTime(game) : "";
+  renderIdentityState();
   renderSyncButtons();
+}
+
+function identityFallback() {
+  const passport = status?.auth.active_by_game?.[game];
+  return passport ? `通行证 ${passport} · 未绑定` : "米游社账号";
+}
+
+function isSyncing() {
+  return syncing.size > 0 || Object.values(workspaces).some((workspace) => workspace.syncing);
+}
+
+function renderIdentityState() {
+  const control = $("#identity");
+  control.disabled = !status || usesEnvCookie() || isSyncing();
+  control.title = usesEnvCookie() ? "清空 .env 中的 MYS_COOKIE 后才能切换账号"
+    : isSyncing() ? "同步完成后可切换账号" : `切换${GAMES[game].name}账号`;
 }
 
 function describeSyncTime(name) {
@@ -145,6 +169,7 @@ function renderSyncButtons() {
 async function sync(target) {
   const games = target === "all" ? NAMES : [target];
   games.forEach((name) => syncing.add(name));
+  renderIdentityState();
   renderSyncButtons();
   let reports;
   try {
@@ -185,9 +210,12 @@ function describeReport({ game, error, events, new_snapshot }) {
 async function refreshStatus() {
   const current = generation;
   try {
-    const next = await backend.getStatus();
+    const [next, list] = await Promise.all([
+      backend.getStatus(), backend.listAccounts().catch(() => null),
+    ]);
     if (current !== generation) return;
     status = next;
+    $("#identity").classList.toggle("multiple", list?.accounts.length > 1);
     for (const name of NAMES) {
       cooldownEnds[name] = performance.now() + status[name].cooldown_secs * 1000;
     }
@@ -243,10 +271,11 @@ function startLogin() {
   return changeAccount(logIn);
 }
 
-async function changeAccount(action) {
+async function changeAccount(action, target) {
   if (changingAccount) return;
   $("#account").hidePopover();
-  if (syncing.size || Object.values(workspaces).some((workspace) => workspace.syncing)) {
+  $("#game-accounts").hidePopover();
+  if (isSyncing()) {
     toast("请等待本次同步完成后再操作账号");
     return;
   }
@@ -256,10 +285,10 @@ async function changeAccount(action) {
     const result = await action();
     if (action === logIn && !result) return;
     status = null;
-    resetWorkspaces();
+    resetWorkspaces(target ? [target] : NAMES);
     await refreshStatus();
     await navigate({});
-    await refreshWorkspaces([game, ...NAMES.filter((name) => name !== game)], true);
+    await refreshWorkspaces(target ? [target] : [game, ...NAMES.filter((name) => name !== game)], true);
     toast(action === logIn ? "扫码登录成功" : "账号已更新");
   } catch (err) {
     toast(err.message, { error: true });
@@ -312,6 +341,7 @@ document.addEventListener("contextmenu", (event) => {
   if (!canCopy && !event.target.closest("input")) event.preventDefault();
 });
 
+$("main").append(settings.element);
 resetWorkspaces();
 navigate({});
 await refreshStatus();

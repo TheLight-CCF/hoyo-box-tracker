@@ -291,9 +291,9 @@ impl MhyAuth {
         game: Game,
         uid: &str,
     ) -> Result<GachaAuthKey, AuthError> {
-        let account = self
-            .store
-            .active_account()?
+        let file = self.store.snapshot()?;
+        let account = file
+            .selected(Some(game))
             .ok_or(AuthError::AccountNotFound)?;
         if account.stoken.is_empty() {
             return Err(AuthError::NoStoken);
@@ -307,7 +307,7 @@ impl MhyAuth {
             })
             .ok_or(AuthError::RoleNotFound(game))?;
 
-        let request = self.authkey_request(&account, role)?;
+        let request = self.authkey_request(account, role)?;
         let envelope = fetcher::execute(&self.http, request).await?;
         Ok(GachaAuthKey {
             authkey: data_str(&envelope, "/authkey")?,

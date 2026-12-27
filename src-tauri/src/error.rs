@@ -38,6 +38,10 @@ pub enum CommandError {
     QrLoginNotFound,
     #[error("不支持的游戏：{0}")]
     InvalidGame(String),
+    #[error("当前使用 MYS_COOKIE，请清空后再切换账号")]
+    CookieOverride,
+    #[error("正在同步或更新账号，请稍后再试")]
+    AccountBusy,
     #[error("不支持的抽卡记录同步方式：{0}")]
     InvalidGachaMode(String),
     #[error("{game}刚刚同步过，请在 {retry_after_secs} 秒后再试")]
@@ -67,6 +71,8 @@ impl CommandError {
             Self::InvalidPngName => "INVALID_PNG_NAME",
             Self::QrImage(_) => "QR_IMAGE",
             Self::QrLoginNotFound => "QR_LOGIN_NOT_FOUND",
+            Self::AccountBusy => "ACCOUNT_BUSY",
+            Self::CookieOverride => "COOKIE_OVERRIDE",
             Self::InvalidGame(_) => "INVALID_GAME",
             Self::InvalidGachaMode(_) => "INVALID_GACHA_MODE",
             Self::Cooldown { .. } => "SYNC_COOLDOWN",

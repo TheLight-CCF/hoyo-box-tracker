@@ -5,6 +5,7 @@
 //! 已被 `.gitignore` 屏蔽的 `data/` 目录。
 
 use std::{
+    collections::BTreeMap,
     fmt, fs, io,
     io::Write,
     path::{Path, PathBuf},
@@ -17,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::{AuthError, device::Device};
-use crate::{config::Cookie, fetcher::GameRole};
+use crate::{config::Cookie, fetcher::GameRole, models::Game};
 
 /// 相对于 [`crate::paths::app_root`] 的默认凭证文件位置。
 pub const DEFAULT_CREDENTIALS_PATH: &str = "data/credentials.json";
@@ -141,6 +142,7 @@ pub struct AccountView {
 #[derive(Debug, Serialize)]
 pub struct AccountList {
     pub active_uid: Option<String>,
+    pub active_by_game: BTreeMap<String, String>,
     pub accounts: Vec<AccountView>,
 }
 
@@ -156,19 +158,22 @@ fn mask(value: &str) -> String {
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
-struct CredentialFile {
+pub(crate) struct CredentialFile {
     /// 当前使用的账号，即最近一次扫码登录的账号。
     active_uid: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    active_by_game: BTreeMap<String, String>,
     mhy_accounts: Vec<MhyAccount>,
 }
 
 impl CredentialFile {
-    // 兼容旧文件没有 active_uid 或指向已不存在账号的情况。
-    fn active_index(&self) -> usize {
-        self.mhy_accounts
-            .iter()
-            .position(|account| account.uid == self.active_uid)
-            .unwrap_or(0)
+    /// 游戏选择失效或缺失时沿用全局选择，旧文件没有全局选择时使用首个账号。
+    pub(crate) fn selected(&self, game: Option<Game>) -> Option<&MhyAccount> {
+        let find = |uid: &String| self.mhy_accounts.iter().find(|a| &a.uid == uid);
+        game.and_then(|g| self.active_by_game.get(g.as_str()))
+            .and_then(find)
+            .or_else(|| find(&self.active_uid))
+            .or_else(|| self.mhy_accounts.first())
     }
 }
 
@@ -189,18 +194,23 @@ impl CredentialStore {
 
     /// 当前使用的账号；从未登录时返回 `None`。
     pub fn active_account(&self) -> Result<Option<MhyAccount>, StoreError> {
+        Ok(self.snapshot()?.selected(None).cloned())
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<CredentialFile, StoreError> {
         let _guard = self.guard();
-        let file = self.read()?;
-        let index = file.active_index();
-        Ok(file.mhy_accounts.into_iter().nth(index))
+        self.read()
     }
 
     pub fn list_accounts(&self) -> Result<AccountList, AuthError> {
-        let _guard = self.guard();
-        let file = self.read()?;
-        let active = file.mhy_accounts.get(file.active_index());
+        let file = self.snapshot()?;
+        let active = file.selected(None);
         Ok(AccountList {
             active_uid: active.map(|a| a.uid.clone()),
+            active_by_game: Game::ALL.into_iter().filter_map(|game| {
+                let account = file.selected(Some(game))?;
+                Some((game.as_str().to_owned(), account.uid.clone()))
+            }).collect(),
             accounts: file.mhy_accounts.iter().map(MhyAccount::view).collect(),
         })
     }
@@ -208,12 +218,20 @@ impl CredentialStore {
     pub fn switch_account(&self, uid: &str) -> Result<(), AuthError> {
         self.edit_accounts(uid, |file, index| {
             file.active_uid.clone_from(&file.mhy_accounts[index].uid);
+            file.active_by_game.clear();
+        })
+    }
+
+    pub fn switch_game_account(&self, game: Game, uid: &str) -> Result<(), AuthError> {
+        self.edit_accounts(uid, |file, _| {
+            file.active_by_game.insert(game.as_str().to_owned(), uid.to_owned());
         })
     }
 
     pub fn remove_account(&self, uid: &str) -> Result<(), AuthError> {
         self.edit_accounts(uid, |file, index| {
             file.mhy_accounts.remove(index);
+            file.active_by_game.retain(|_, uid| file.mhy_accounts.iter().any(|a| a.uid == *uid));
             if !file.mhy_accounts.iter().any(|a| a.uid == file.active_uid) {
                 file.active_uid = file.mhy_accounts.first()
                     .map(|a| a.uid.clone())
@@ -296,6 +314,7 @@ impl CredentialStore {
         let _guard = self.login_guard(Some(login))?;
         let mut file = self.read()?;
         file.active_uid.clone_from(&account.uid);
+        file.active_by_game.clear();
         match file
             .mhy_accounts
             .iter_mut()
@@ -470,6 +489,33 @@ pub(crate) mod tests {
             is_chosen,
             ..GameRole::default()
         }
+    }
+
+    #[test]
+    fn game_selections_survive_reload_and_fall_back_to_legacy_active_uid() {
+        let temp = TempStore::new();
+        let store = &temp.store;
+        temp.write_raw(&serde_json::json!({
+            "active_uid": "2", "mhy_accounts": [account("1"), account("2"), account("3")]
+        }).to_string());
+        assert_eq!(store.list_accounts().unwrap().active_by_game["genshin"], "2");
+        store.switch_game_account(Game::Genshin, "1").unwrap();
+        store.switch_game_account(Game::StarRail, "3").unwrap();
+        let reopened = CredentialStore::new(temp.path());
+        let list = reopened.list_accounts().unwrap();
+        assert_eq!(list.active_uid.as_deref(), Some("2"));
+        assert_eq!(list.active_by_game["genshin"], "1");
+        assert_eq!(list.active_by_game["starrail"], "3");
+        store.remove_account("1").unwrap();
+        assert!(!store.snapshot().unwrap().active_by_game.contains_key("genshin"));
+        let list = store.list_accounts().unwrap();
+        assert_eq!(list.active_by_game["genshin"], "2");
+        assert_eq!(list.active_by_game["starrail"], "3");
+        store.switch_account("2").unwrap();
+        assert_eq!(store.list_accounts().unwrap().active_by_game["starrail"], "2");
+        store.switch_game_account(Game::Genshin, "3").unwrap();
+        store.clear().unwrap();
+        assert!(store.list_accounts().unwrap().active_by_game.is_empty());
     }
 
     #[test]

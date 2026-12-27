@@ -123,7 +123,7 @@
 
     <header class="command-bar">
       <h1 id="game-name"></h1>
-      <p id="identity" class="identity-line selectable"></p>
+      <button id="identity" class="identity-line" popovertarget="game-accounts" disabled></button>
       <p id="sync-time" class="muted"></p>
       <button id="sync-all" class="button" title="依次同步原神与星穹铁道">双游同步</button>
       <button id="sync" class="button primary">
@@ -133,6 +133,7 @@
 
     <main></main>
 
+    <aside id="game-accounts" class="account" popover aria-label="切换当前游戏账号"></aside>
     <aside id="account" class="account" popover aria-label="快速切换账号"></aside>
 
     <dialog id="login" class="login" aria-labelledby="login-title">

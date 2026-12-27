@@ -46,6 +46,7 @@ pub async fn poll_qr_login(
     state: State<'_, AppState>,
     ticket: String,
 ) -> CommandResult<QrLoginStatus> {
+    let _selection = state.selection.try_write().map_err(|_| CommandError::AccountBusy)?;
     let session = state
         .qr_login(&ticket)
         .ok_or(CommandError::QrLoginNotFound)?;
@@ -75,6 +76,7 @@ pub fn get_auth_status(state: State<'_, AppState>) -> CommandResult<AuthStatus> 
 /// 清除本机保存的登录凭证。已同步的数据不受影响。
 #[tauri::command(async)]
 pub fn logout(state: State<'_, AppState>) -> CommandResult<()> {
+    let _selection = state.selection.try_write().map_err(|_| CommandError::AccountBusy)?;
     state.cancel_qr_login(None);
     Ok(state.auth.logout()?)
 }
@@ -85,8 +87,23 @@ pub fn list_accounts(state: State<'_, AppState>) -> CommandResult<hoyo_box_core:
 }
 
 #[tauri::command(async)]
-pub fn switch_account(state: State<'_, AppState>, uid: String) -> CommandResult<()> {
-    Ok(state.auth.store().switch_account(&uid)?)
+pub fn switch_account(
+    state: State<'_, AppState>,
+    uid: String,
+    game: Option<String>,
+) -> CommandResult<()> {
+    let game = game.as_deref().map(super::parse_game).transpose()?;
+    let _selection = state.selection.try_write().map_err(|_| CommandError::AccountBusy)?;
+    let status = state.auth_status()?;
+    if status.logged_in && status.account.is_none() {
+        return Err(CommandError::CookieOverride);
+    }
+    let store = state.auth.store();
+    match game {
+        Some(game) => store.switch_game_account(game, &uid)?,
+        None => store.switch_account(&uid)?,
+    }
+    Ok(())
 }
 
 #[tauri::command(async)]
@@ -96,5 +113,6 @@ pub fn set_account_note(state: State<'_, AppState>, uid: String, note: String) -
 
 #[tauri::command(async)]
 pub fn remove_account(state: State<'_, AppState>, uid: String) -> CommandResult<()> {
+    let _selection = state.selection.try_write().map_err(|_| CommandError::AccountBusy)?;
     Ok(state.auth.store().remove_account(&uid)?)
 }

@@ -90,6 +90,7 @@ pub async fn sync_gacha(
     full: Option<bool>,
 ) -> CommandResult<GachaSyncReport> {
     let game = parse_game(&game)?;
+    let _selection = state.selection.read().await;
     let mode = parse_mode(mode)?;
     let mut report = sync(&state, game, full.unwrap_or_default(), |cutoffs| {
         state.fetch_gacha(game, mode, cutoffs)

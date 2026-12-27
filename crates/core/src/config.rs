@@ -121,6 +121,22 @@ impl AppConfig {
         source: EnvSource<'_>,
         process: impl Fn(&str) -> Option<String>,
     ) -> Result<Self, ConfigError> {
+        Self::environment(source, process)?.resolve(|| store.active_account())
+    }
+
+    pub fn for_game(
+        store: &CredentialStore,
+        source: EnvSource<'_>,
+        game: Game,
+    ) -> Result<Self, ConfigError> {
+        Self::environment(source, |key| std::env::var(key).ok())?
+            .resolve(|| Ok(store.snapshot()?.selected(Some(game)).cloned()))
+    }
+
+    fn environment(
+        source: EnvSource<'_>,
+        process: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, ConfigError> {
         let file_vars = match source {
             EnvSource::Process(path) => match dotenvy::from_path_iter(path) {
                 Ok(iter) => iter.collect::<Result<HashMap<_, _>, _>>(),
@@ -141,43 +157,44 @@ impl AppConfig {
             }
         }
         .map_err(redact_dotenv_error)?;
-        Self::resolve(
-            |key| match source {
-                EnvSource::Process(_) => process(key).or_else(|| file_vars.get(key).cloned()),
-                EnvSource::Isolated(_) => file_vars.get(key).cloned(),
-            },
-            || store.active_account(),
-        )
+        Ok(Self::from_lookup(|key| match source {
+            EnvSource::Process(_) => process(key).or_else(|| file_vars.get(key).cloned()),
+            EnvSource::Isolated(_) => file_vars.get(key).cloned(),
+        }))
     }
 
-    fn resolve(
-        lookup: impl Fn(&str) -> Option<String>,
-        saved_account: impl FnOnce() -> Result<Option<MhyAccount>, StoreError>,
-    ) -> Result<Self, ConfigError> {
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
         let get = |key: &str| {
             lookup(key)
                 .map(|value| value.trim().to_owned())
                 .filter(|value| !value.is_empty())
         };
-        let mut config = Self {
-            cookie: Cookie::new(""),
+        let cookie = get("MYS_COOKIE").filter(|value| !value.contains(COOKIE_PLACEHOLDER));
+        Self {
+            cookie: Cookie::new(cookie.unwrap_or_default()),
             genshin_uid: get("GENSHIN_UID"),
             starrail_uid: get("STARRAIL_UID"),
             device_id: get("MYS_DEVICE_ID"),
             device_fp: get("MYS_DEVICE_FP"),
             device_account: None,
             account: None,
-        };
-
-        // 手动指定 Cookie 时完全不使用已保存的账号，以免把甲账号的 UID 配给乙账号的 Cookie。
-        if let Some(cookie) =
-            get("MYS_COOKIE").filter(|cookie| !cookie.contains(COOKIE_PLACEHOLDER))
-        {
-            config.cookie = Cookie::new(cookie);
-            return Ok(config);
         }
+    }
 
+    fn resolve(
+        self,
+        saved_account: impl FnOnce() -> Result<Option<MhyAccount>, StoreError>,
+    ) -> Result<Self, ConfigError> {
+        // 手动指定 Cookie 时完全不使用已保存的账号。
+        if !self.cookie.expose().is_empty() {
+            return Ok(self);
+        }
         let account = saved_account()?.ok_or(ConfigError::NotLoggedIn)?;
+        Ok(self.with_account(&account))
+    }
+
+    fn with_account(self, account: &MhyAccount) -> Self {
+        let mut config = self;
         config.cookie = account.cookie();
         config.account = Some(account.view());
         let saved_uid = |game_biz| account.game_uid(game_biz).map(str::to_owned);
@@ -187,9 +204,9 @@ impl AppConfig {
         if config.device_id.is_none() && config.device_fp.is_none() {
             config.device_id = account.device.id().map(str::to_owned);
             config.device_fp = account.device.fp().map(str::to_owned);
-            config.device_account = Some(account.uid);
+            config.device_account = Some(account.uid.clone());
         }
-        Ok(config)
+        config
     }
 
     pub fn uid(&self, game: Game) -> Option<&str> {
@@ -219,6 +236,9 @@ pub struct AuthStatus {
     pub logged_in: bool,
     /// 扫码登录的米游社账号；使用手动指定的 Cookie 时没有账号信息，为 `None`。
     pub account: Option<AccountView>,
+    /// 各游戏实际使用的通行证，手动 Cookie 和未登录时为空。
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub active_by_game: HashMap<&'static str, String>,
     /// 同步所用的原神角色，含 UID、昵称与区服；没有可用的 UID 时为 `None`。
     pub genshin: Option<GameRole>,
     /// 同步所用的星铁角色。
@@ -232,11 +252,30 @@ impl AuthStatus {
     }
 
     pub fn load_from(store: &CredentialStore, source: EnvSource<'_>) -> Result<Self, ConfigError> {
-        match AppConfig::load_from(store, source) {
-            Ok(config) => Ok(config.into()),
-            Err(ConfigError::NotLoggedIn) => Ok(Self::default()),
-            Err(err) => Err(err),
+        let env = AppConfig::environment(source, |key| std::env::var(key).ok())?;
+        if !env.cookie.expose().is_empty() {
+            return Ok(env.into());
         }
+        // 全局账号和双游角色始终从同一份凭证快照解析。
+        let file = store.snapshot()?;
+        let Some(global) = file.selected(None) else {
+            return Ok(Self::default());
+        };
+        let mut status = Self {
+            logged_in: true,
+            account: Some(global.view()),
+            ..Self::default()
+        };
+        for game in Game::ALL {
+            let account = file.selected(Some(game)).unwrap_or(global);
+            status.active_by_game.insert(game.as_str(), account.uid.clone());
+            let role = env.clone().with_account(account).role(game);
+            match game {
+                Game::Genshin => status.genshin = role,
+                Game::StarRail => status.starrail = role,
+            }
+        }
+        Ok(status)
     }
 
     /// 某款游戏所用的角色。
@@ -256,6 +295,7 @@ impl From<AppConfig> for AuthStatus {
     fn from(config: AppConfig) -> Self {
         Self {
             logged_in: true,
+            active_by_game: HashMap::new(),
             genshin: config.role(Game::Genshin),
             starrail: config.role(Game::StarRail),
             account: config.account,
@@ -276,14 +316,12 @@ mod tests {
     use crate::auth::store_tests::{TempStore, account};
 
     fn resolve(vars: &[(&str, &str)], saved: Option<MhyAccount>) -> Result<AppConfig, ConfigError> {
-        AppConfig::resolve(
-            |key| {
-                vars.iter()
-                    .find(|(name, _)| *name == key)
-                    .map(|(_, value)| (*value).to_owned())
-            },
-            || Ok(saved),
-        )
+        AppConfig::from_lookup(|key| {
+            vars.iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| (*value).to_owned())
+        })
+        .resolve(|| Ok(saved))
     }
 
     #[test]

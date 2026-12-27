@@ -82,6 +82,7 @@ export function createGacha(game, session) {
   async function sync(mode, full = false) {
     if (syncing) return;
     syncing = true;
+    session.syncChanged();
     renderSyncButtons();
     const { name } = GAMES[game];
     try {
@@ -95,6 +96,7 @@ export function createGacha(game, session) {
       toast(`${name}抽卡记录同步失败：${err.message}`, { error: true, action });
     }
     syncing = false;
+    session.syncChanged();
     await load();
   }
 

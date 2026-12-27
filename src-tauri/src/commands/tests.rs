@@ -1371,6 +1371,70 @@ async fn unusable_database_is_reported_and_recoverable() {
 }
 
 #[test]
+fn game_switch_ipc_routes_queries_and_respects_selection_locks() {
+    let app = TestApp::new().log_in();
+    let mut file: Value = serde_json::from_slice(&fs::read(app.credentials()).unwrap()).unwrap();
+    let other_uid = "100000009";
+    let mut other = file["mhy_accounts"][0].clone();
+    other["uid"] = json!("2");
+    other["game_roles"][0]["game_uid"] = json!(other_uid);
+    file["mhy_accounts"].as_array_mut().unwrap().push(other);
+    fs::write(app.credentials(), file.to_string()).unwrap();
+    app.state().with_db(|db| db.record(snapshot(other_uid, 1234, 0))).unwrap();
+
+    let args = json!({"game":"genshin", "uid":"2"});
+    let list = || app.ok("list_accounts", json!({}));
+    assert_eq!(list()["active_by_game"], json!({"genshin":"1", "starrail":"1"}));
+    assert_eq!(app.error_code("switch_account", json!({"game":"all","uid":"2"})), "INVALID_GAME");
+    {
+        let _sync = app.state().selection.try_read().unwrap();
+        assert_eq!(app.error_code("switch_account", args.clone()), "ACCOUNT_BUSY");
+    }
+    app.ok("switch_account", args);
+    let split = json!({"genshin":"2", "starrail":"1"});
+    assert_eq!(list()["active_uid"], "1");
+    assert_eq!(list()["active_by_game"], split);
+    let status = app.ok("get_status", json!({}));
+    assert_eq!(status["auth"]["active_by_game"], split);
+    assert_eq!(status["auth"]["genshin"]["game_uid"], other_uid);
+    assert_eq!(status["genshin"]["last_synced_at"], 1234);
+    for cmd in ["get_box", "get_gacha_summary"] {
+        assert_eq!(app.ok(cmd, json!({"game":"genshin"}))["uid"], other_uid);
+    }
+    fs::write(app.root.join(".env"), "MYS_COOKIE=ltoken=manual").unwrap();
+    assert_eq!(app.error_code("switch_account", json!({"uid":"1"})), "COOKIE_OVERRIDE");
+    assert_eq!(list()["active_by_game"], split);
+    fs::remove_file(app.root.join(".env")).unwrap();
+    app.ok("switch_account", json!({"uid":"1"}));
+    assert_eq!(list()["active_by_game"], json!({"genshin":"1", "starrail":"1"}));
+    app.ok("switch_account", json!({"uid":"2", "game":"starrail"}));
+    app.ok("remove_account", json!({"uid":"2"}));
+    assert_eq!(list()["active_by_game"]["starrail"], "1");
+    app.ok("logout", json!({}));
+    assert_eq!(list()["active_by_game"], json!({}));
+}
+
+#[test]
+fn split_accounts_use_independent_cooldowns_for_both_sync_commands() {
+    let app = TestApp::new();
+    // 两个测试账号均无角色，即使冷却失效也不会发起网络请求。
+    let file = json!({"active_uid":"1", "mhy_accounts":[{"uid":"1"}, {"uid":"2"}]});
+    fs::write(app.credentials(), file.to_string()).unwrap();
+    app.ok("switch_account", json!({"uid":"2", "game":"starrail"}));
+    for (game, uid) in [(Game::Genshin, "1"), (Game::StarRail, "2")] {
+        for channel in [&app.state().cooldown, &app.state().gacha_cooldown] {
+            channel.acquire(game, uid).unwrap().start_cooldown();
+        }
+        let overview = app.ok("get_gacha_summary", json!({"game":game}));
+        assert!(overview["cooldown_secs"].as_u64().unwrap() > 0);
+        assert_eq!(app.error_code("sync_gacha", json!({"game":game})), "SYNC_COOLDOWN");
+    }
+    let reports = app.ok("sync_game", json!({"game":"all"}));
+    assert_eq!(reports[0]["error"]["code"], "SYNC_COOLDOWN");
+    assert_eq!(reports[1]["error"]["code"], "SYNC_COOLDOWN");
+}
+
+#[test]
 fn account_management_ipc_is_redacted_and_scopes_cooldowns() {
     let app = TestApp::new().log_in();
     let mut file: Value = serde_json::from_slice(&fs::read(app.credentials()).unwrap()).unwrap();

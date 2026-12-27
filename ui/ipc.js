@@ -34,7 +34,7 @@ export const saveAiContext = (game, defaultName) =>
 export const logout = () => invoke("logout");
 
 export const listAccounts = () => invoke("list_accounts");
-export const switchAccount = (uid) => invoke("switch_account", { uid });
+export const switchAccount = (uid, game) => invoke("switch_account", { uid, game });
 export const setAccountNote = (uid, note) => invoke("set_account_note", { uid, note });
 export const removeAccount = (uid) => invoke("remove_account", { uid });
 export const getSettings = () => invoke("get_settings");
