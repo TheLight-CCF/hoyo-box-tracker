@@ -14,6 +14,7 @@ use tauri::State;
 use crate::{
     error::{CommandError, CommandResult},
     state::{AppState, lock},
+    updater,
 };
 
 const CONFIG: &str = "data/settings.json";
@@ -26,9 +27,12 @@ pub enum CloseBehavior {
     Tray,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
 struct Preferences {
     close_behavior: CloseBehavior,
+    check_update_on_startup: bool,
+    update_mirror: String,
 }
 
 pub struct Settings {
@@ -39,9 +43,13 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(root: &Path, mode: RunMode) -> Self {
-        let preferences = fs::read(root.join(CONFIG)).ok()
+        let mut preferences: Preferences = fs::read(root.join(CONFIG)).ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
             .unwrap_or_default();
+        // 手工编辑的无效地址（可能包含凭证）也不能返回给前端。
+        if updater::validate_mirror(&preferences.update_mirror).is_err() {
+            preferences.update_mirror.clear();
+        }
         Self {
             root: root.to_owned(),
             mode,
@@ -53,9 +61,18 @@ impl Settings {
         lock(&self.preferences).close_behavior
     }
 
-    fn save(&self, close_behavior: CloseBehavior) -> io::Result<()> {
+    pub fn mode(&self) -> RunMode {
+        self.mode
+    }
+
+    pub fn update_mirror(&self) -> String {
+        lock(&self.preferences).update_mirror.clone()
+    }
+
+    fn save(&self, edit: impl FnOnce(&mut Preferences)) -> io::Result<()> {
         let mut current = lock(&self.preferences);
-        let next = Preferences { close_behavior };
+        let mut next = current.clone();
+        edit(&mut next);
         fs::create_dir_all(self.root.join("data"))?;
         let path = self.root.join(CONFIG);
         let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
@@ -86,9 +103,11 @@ pub struct SettingsView {
     root: PathBuf,
     mode: RunMode,
     version: &'static str,
-    close_behavior: CloseBehavior,
-    database: Stats,
-    images: Stats,
+    #[serde(flatten)]
+    preferences: Preferences,
+    default_update_mirror: &'static str,
+    database: Option<Stats>,
+    images: Option<Stats>,
 }
 
 fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
@@ -166,21 +185,54 @@ fn scan_images(dir: &Path, clear: bool, stats: &mut Stats) -> io::Result<()> {
 }
 
 #[tauri::command(async)]
-pub fn get_settings(state: State<'_, AppState>) -> CommandResult<SettingsView> {
+pub fn get_settings(
+    state: State<'_, AppState>,
+    include_stats: Option<bool>,
+) -> CommandResult<SettingsView> {
     let settings = &state.settings;
+    // 启动时只读取内存中的偏好，避免遍历整个图片缓存。
+    let (database, images) = if include_stats.unwrap_or(true) {
+        (
+            Some(database_stats(&settings.root).map_err(CommandError::DataDirectory)?),
+            Some(images(&settings.root, false).map_err(CommandError::DataDirectory)?),
+        )
+    } else {
+        (None, None)
+    };
     Ok(SettingsView {
         root: settings.root.clone(),
         mode: settings.mode,
         version: env!("CARGO_PKG_VERSION"),
-        close_behavior: settings.close_behavior(),
-        database: database_stats(&settings.root).map_err(CommandError::DataDirectory)?,
-        images: images(&settings.root, false).map_err(CommandError::DataDirectory)?,
+        preferences: lock(&settings.preferences).clone(),
+        default_update_mirror: updater::DEFAULT_UPDATE_MIRROR,
+        database,
+        images,
     })
 }
 
 #[tauri::command(async)]
 pub fn set_close_behavior(state: State<'_, AppState>, behavior: CloseBehavior) -> CommandResult<()> {
-    Ok(state.settings.save(behavior)?)
+    Ok(state.settings.save(|p| p.close_behavior = behavior)?)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn set_update_preferences(
+    state: State<'_, AppState>,
+    check_update_on_startup: Option<bool>,
+    update_mirror: Option<String>,
+) -> CommandResult<()> {
+    let mirror = update_mirror.as_deref().map(str::trim);
+    if let Some(value) = mirror {
+        updater::validate_mirror(value)?;
+    }
+    Ok(state.settings.save(|p| {
+        if let Some(enabled) = check_update_on_startup {
+            p.check_update_on_startup = enabled;
+        }
+        if let Some(value) = mirror {
+            p.update_mirror = value.to_owned();
+        }
+    })?)
 }
 
 #[tauri::command(async)]

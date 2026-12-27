@@ -1,7 +1,7 @@
 // 后端命令。失败时抛出结构化错误 `{ code, message, retcode, retry_after_secs }`，其中
 // `message` 可以直接展示给用户。
 //
-// 会访问米游社的只有同步（角色与抽卡记录）与扫码登录，都只能由用户点击触发；其余命令只读取本地数据。
+// 同步与扫码登录仅由用户触发。版本检查与下载使用独立的无 Cookie 客户端。
 
 const { invoke } = window.__TAURI__.core;
 
@@ -37,7 +37,10 @@ export const listAccounts = () => invoke("list_accounts");
 export const switchAccount = (uid, game) => invoke("switch_account", { uid, game });
 export const setAccountNote = (uid, note) => invoke("set_account_note", { uid, note });
 export const removeAccount = (uid) => invoke("remove_account", { uid });
-export const getSettings = () => invoke("get_settings");
+export const getSettings = (includeStats = true) => invoke("get_settings", { includeStats });
+export const setUpdatePreferences = (changes) => invoke("set_update_preferences", changes);
+export const checkForUpdates = () => invoke("check_for_updates");
+export const installUpdate = (version) => invoke("install_update", { version });
 export const setCloseBehavior = (behavior) => invoke("set_close_behavior", { behavior });
 export const openDataDirectory = () => invoke("open_data_directory");
 export const clearImageCache = () => invoke("clear_image_cache");

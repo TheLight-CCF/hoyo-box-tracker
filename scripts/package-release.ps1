@@ -110,10 +110,13 @@ $setupExe = Join-Path $outputDir "$baseName-setup.exe"
 New-PortableZip $portableZip $contents
 Copy-Item $installer $setupExe
 
-Get-Item $portableZip, $setupExe | ForEach-Object {
+$artifacts = Get-Item -LiteralPath $portableZip, $setupExe | ForEach-Object {
     [pscustomobject]@{
         Name   = $_.Name
         SizeMB = [math]::Round($_.Length / 1MB, 2)
-        SHA256 = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+        SHA256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     }
-} | Format-List
+}
+$lines = $artifacts | ForEach-Object { "$($_.SHA256)  $($_.Name)" }
+[IO.File]::WriteAllText((Join-Path $outputDir 'SHA256SUMS.txt'), ($lines -join "`n") + "`n", [Text.Encoding]::ASCII)
+$artifacts | Format-List

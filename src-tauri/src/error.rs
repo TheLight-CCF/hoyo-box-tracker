@@ -56,6 +56,8 @@ pub enum CommandError {
     DataDirectory(io::Error),
     #[error("文件保存失败，请检查所选位置能否写入：{0}")]
     FileWrite(#[from] io::Error),
+    #[error("{0}")]
+    Update(&'static str),
 }
 
 impl CommandError {
@@ -81,6 +83,7 @@ impl CommandError {
             Self::CharacterNotFound(_) => "CHARACTER_NOT_FOUND",
             Self::DataDirectory(_) => "DATA_DIRECTORY",
             Self::FileWrite(_) => "FILE_WRITE",
+            Self::Update(_) => "UPDATE_ERROR",
         }
     }
 }

@@ -24,12 +24,142 @@ function stats({ files, bytes }) {
   return `${files} 个文件 · ${size}`;
 }
 
+function updateControls(manage, isSyncing) {
+  const startup = h("input", { type: "checkbox", role: "switch", onchange: toggle });
+  const mirror = h("input", {
+    type: "url", "aria-label": "更新中转地址", spellcheck: "false",
+    onkeydown: (e) => { if (!e.isComposing && e.key === "Enter") save.click(); },
+  });
+  const save = button("保存", saveMirror);
+  const check = button("检查更新", () => checkVersion(false));
+  const result = h("div", { class: "update-result", "aria-live": "polite", hidden: true });
+  const element = h("div", { class: "updates", hidden: true },
+    h("div", { class: "setting-row" }, h("label", {}, startup, "启动时检查更新"), check),
+    result,
+    h("div", { class: "update-mirror" }, h("label", {}, "更新中转", mirror), save),
+    muted("仅用于版本检查与下载。留空使用默认中转，连接失败时回退到 GitHub。请只填写可信的 HTTPS 地址。"),
+  );
+  let mode, busy = false, checked = false;
+
+  function load(info) {
+    if (mode) return;
+    mode = info.mode;
+    startup.checked = info.check_update_on_startup;
+    mirror.placeholder = info.default_update_mirror;
+    mirror.value = info.update_mirror;
+    element.hidden = false;
+  }
+
+  function setBusy(value) {
+    busy = value;
+    check.disabled = save.disabled = mirror.disabled = value;
+  }
+
+  async function toggle() {
+    startup.disabled = true;
+    try {
+      await backend.setUpdatePreferences({ check_update_on_startup: startup.checked });
+    } catch (err) {
+      startup.checked = !startup.checked;
+      report(err);
+    } finally {
+      startup.disabled = false;
+    }
+  }
+
+  async function saveMirror() {
+    setBusy(true);
+    try {
+      const address = mirror.value.trim();
+      await backend.setUpdatePreferences({ update_mirror: address });
+      mirror.value = address;
+      result.hidden = true;
+      result.replaceChildren();
+      toast(address ? "更新中转已保存" : "已恢复默认更新中转");
+    } catch (err) {
+      report(err);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function install(version, control) {
+    if (busy) return;
+    if (isSyncing()) return toast("请等待同步完成后再更新");
+    setBusy(true);
+    control.disabled = true;
+    control.textContent = "正在下载并校验…";
+    try {
+      await backend.installUpdate(version);
+    } catch (err) {
+      report(err);
+      control.textContent = "立即更新";
+      control.disabled = false;
+      setBusy(false);
+    }
+  }
+
+  async function checkVersion(silent) {
+    if (busy || (silent && checked)) return;
+    checked = true;
+    setBusy(true);
+    check.textContent = "检查中…";
+    result.hidden = true;
+    result.replaceChildren();
+    try {
+      const update = await backend.checkForUpdates();
+      if (!update) {
+        if (!silent) toast("当前已是最新正式版");
+        return;
+      }
+      const { version, notes } = update;
+      const title = `发现新版本 v${version}`;
+      const hint = {
+        development: "开发态仅支持查看更新说明。",
+        portable: "校验通过后会自动重启，保留本地数据。",
+        installed: "校验通过后会退出当前程序并启动安装向导。",
+      };
+      result.append(
+        h("header", {}, h("strong", {}, title), mode !== "development" &&
+          button("立即更新", (e) => install(version, e.currentTarget), "primary")),
+        h("p", { class: "update-notes selectable scroll" }, notes || "此版本未提供更新说明。"),
+        muted(hint[mode]),
+      );
+      result.hidden = false;
+      if (silent && startup.checked) {
+        toast(title, { action: { label: "前往更新", run: async () => {
+          await manage();
+          element.scrollIntoView({ block: "center" });
+        } } });
+      }
+    } catch (err) {
+      if (!silent) report(err);
+    } finally {
+      check.textContent = "检查更新";
+      setBusy(false);
+    }
+  }
+
+  async function checkOnStartup() {
+    try {
+      const info = await backend.getSettings(false);
+      load(info);
+      if (info.check_update_on_startup) await checkVersion(true);
+    } catch {
+      // 启动时静默失败，仍可在设置中手动检查。
+    }
+  }
+
+  return { element, load, checkOnStartup };
+}
+
 export function createSettings({ login, change, manage, usesEnvCookie, currentGame, isSyncing }) {
   const panel = document.querySelector("#account");
   const gamePanel = document.querySelector("#game-accounts");
   const list = h("div");
   const data = h("section");
   const version = h("span", { class: "muted" });
+  const updates = updateControls(manage, isSyncing);
   const dialog = document.querySelector("#logout");
   const add = () => button("扫码添加账号", login, "primary");
   const element = h("div", { class: "settings scroll", hidden: true },
@@ -43,7 +173,8 @@ export function createSettings({ login, change, manage, usesEnvCookie, currentGa
       h("section", {},
         h("h2", {}, "关于"),
         h("p", {}, "Hoyo Box Tracker　", version),
-        muted("离线优先，账号凭证与游戏记录保存在本机。仅在主动扫码或同步时联网，不在后台自动同步。"),
+        updates.element,
+        muted("账号凭证与游戏记录保存在本机，不在后台自动同步。检查更新不会发送账号信息。"),
         muted("登录凭证以明文保存，请勿分享数据目录。AI 导出不含 UID 和昵称。"),
       ),
     ),
@@ -150,6 +281,7 @@ export function createSettings({ login, change, manage, usesEnvCookie, currentGa
     try {
       const info = await backend.getSettings();
       version.textContent = `v${info.version}`;
+      updates.load(info);
       const choices = h("fieldset", {}, h("legend", {}, "关闭主窗口时"));
       for (const [value, label] of [["exit", "直接退出主程序"], ["tray", "隐藏至系统托盘"]]) {
         const input = h("input", { type: "radio", name: "close", value, checked: value === info.close_behavior });
@@ -196,5 +328,8 @@ export function createSettings({ login, change, manage, usesEnvCookie, currentGa
       if (event.newState === "open") accounts(target);
     });
   }
-  return { element, load: () => Promise.all([accounts(), loadData()]), confirmLogout: () => confirmLogout() };
+  return {
+    element, load: () => Promise.all([accounts(), loadData()]),
+    confirmLogout: () => confirmLogout(), checkOnStartup: updates.checkOnStartup,
+  };
 }

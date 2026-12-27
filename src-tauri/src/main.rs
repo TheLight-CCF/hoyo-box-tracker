@@ -8,6 +8,7 @@ mod cooldown;
 mod error;
 mod settings;
 mod state;
+mod updater;
 
 use std::{error::Error, io, process::ExitCode};
 
@@ -41,6 +42,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn Error>> {
     // 在此完成可能失败的初始化，不要放进 Tauri 的 setup 钩子：钩子返回错误会导致 panic。
     let (root, mode) = app_location()?;
+    updater::cleanup_old(mode);
     let state = AppState::new(&root, mode, default_log_root())?;
     let app = commands::register(tauri::Builder::default(), state)
         .on_window_event(|window, event| {

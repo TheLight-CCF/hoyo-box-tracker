@@ -348,3 +348,4 @@ await refreshStatus();
 // 先读取当前的游戏，尽快显示内容。
 await refreshWorkspaces([game]);
 await refreshWorkspaces(NAMES.filter((name) => name !== game));
+settings.checkOnStartup();

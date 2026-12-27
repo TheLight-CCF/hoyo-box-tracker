@@ -1468,6 +1468,43 @@ fn account_management_ipc_is_redacted_and_scopes_cooldowns() {
 }
 
 #[test]
+fn update_preferences_are_optional_and_saved_independently() {
+    let app = TestApp::new();
+    let read = || app.ok("get_settings", json!({}));
+    assert_eq!(read()["check_update_on_startup"], false);
+    assert_eq!(read()["update_mirror"], "");
+    app.ok("set_update_preferences", json!({"check_update_on_startup":true}));
+    app.ok("set_update_preferences", json!({"update_mirror":" https://mirror.example "}));
+    app.ok("set_close_behavior", json!({"behavior":"tray"}));
+    assert_eq!(read()["check_update_on_startup"], true);
+    let startup = app.ok("get_settings", json!({"includeStats":false}));
+    assert_eq!(startup["check_update_on_startup"], true);
+    assert!(startup["images"].is_null());
+    assert_eq!(read()["update_mirror"], "https://mirror.example");
+    assert_eq!(read()["close_behavior"], "tray");
+    let invalid = app.invoke("set_update_preferences", json!({"update_mirror":"https://user@host"})).unwrap_err();
+    assert_eq!(invalid["code"], "UPDATE_ERROR");
+    assert!(!invalid.to_string().contains("user@host"));
+    let saved = AppState::isolated(&app.root).unwrap();
+    assert_eq!(saved.settings.update_mirror(), "https://mirror.example");
+    let path = app.root.join("data/settings.json");
+    let prefs: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(prefs["check_update_on_startup"], true);
+    fs::write(path, r#"{"close_behavior":"tray"}"#).unwrap();
+    let old = AppState::isolated(&app.root).unwrap();
+    assert_eq!(old.settings.close_behavior(), crate::settings::CloseBehavior::Tray);
+    assert_eq!(old.settings.update_mirror(), "");
+}
+
+#[test]
+fn development_cannot_install() {
+    let app = TestApp::new();
+    let error = app.invoke("install_update", json!({"version":"1.0.0"})).unwrap_err();
+    assert_eq!(error["code"], "UPDATE_ERROR");
+    assert!(error["message"].as_str().unwrap().contains("开发态"));
+}
+
+#[test]
 fn settings_round_trip_and_corruption_fallback() {
     let app = TestApp::new();
     let load = || AppState::isolated(&app.root).unwrap().settings.close_behavior();

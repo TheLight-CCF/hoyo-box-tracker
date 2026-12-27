@@ -16,12 +16,14 @@ use crate::{
     error::{CommandError, CommandResult},
     settings,
     state::AppState,
+    updater,
 };
 
 /// 登记全局状态与全部命令。
 pub fn register<R: Runtime>(builder: Builder<R>, state: AppState) -> Builder<R> {
     builder
         .manage(state)
+        .manage(updater::Updater::default())
         .invoke_handler(tauri::generate_handler![
             auth::start_qr_login,
             auth::poll_qr_login,
@@ -30,6 +32,9 @@ pub fn register<R: Runtime>(builder: Builder<R>, state: AppState) -> Builder<R> 
             auth::logout,
             settings::get_settings,
             settings::set_close_behavior,
+            settings::set_update_preferences,
+            updater::check_for_updates,
+            updater::install_update,
             settings::open_data_directory,
             settings::clear_image_cache,
             auth::list_accounts,
