@@ -1,6 +1,7 @@
 //! 由 `tauri::State` 管理的全局状态。
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -11,18 +12,22 @@ use hoyo_box_core::{
     config::{AuthStatus, ConfigError, EnvSource},
     db::{DEFAULT_DB_PATH, Database, DbError},
     models::{AccountSnapshot, GachaCutoffs, GachaSyncMode, Game},
+    paths::RunMode,
     sync::{GachaFetch, SyncError, fetch_gacha, fetch_snapshot},
 };
 
 use crate::{cooldown::CooldownLock, error::CommandResult};
 
 pub struct AppState {
+    pub settings: crate::settings::Settings,
     pub auth: MhyAuth,
     pub avatars: AvatarCache,
     /// 角色同步的冷却。
     pub cooldown: CooldownLock,
     /// 抽卡记录同步的冷却，与角色同步互不影响。
     pub gacha_cooldown: CooldownLock,
+    /// 未绑定角色时，只展示本次运行中由该账号主动同步的缓存记录。
+    gacha_uids: Mutex<HashMap<(&'static str, String), String>>,
     env_file: PathBuf,
     isolated: bool,
     /// 游戏存放日志的目录，从中找到游戏的网页缓存。
@@ -39,13 +44,15 @@ impl AppState {
     ///
     /// `game_log_root` 见 [`hoyo_box_core::gacha_cache::default_log_root`]。它必须由调用方指定，
     /// 以免测试读取到本机真实的游戏缓存并因此联网。
-    pub fn new(root: &Path, game_log_root: Option<PathBuf>) -> Result<Self, AuthError> {
+    pub fn new(root: &Path, mode: RunMode, game_log_root: Option<PathBuf>) -> Result<Self, AuthError> {
         let store = CredentialStore::new(root.join(DEFAULT_CREDENTIALS_PATH));
         Ok(Self {
+            settings: crate::settings::Settings::new(root, mode),
             auth: MhyAuth::new(store)?,
             avatars: AvatarCache::new(root.join(DEFAULT_AVATAR_DIR))?,
             cooldown: CooldownLock::default(),
             gacha_cooldown: CooldownLock::default(),
+            gacha_uids: Mutex::default(),
             env_file: root.join(".env"),
             isolated: false,
             game_log_root,
@@ -57,7 +64,7 @@ impl AppState {
 
     #[cfg(test)]
     pub fn isolated(root: &Path) -> Result<Self, AuthError> {
-        let mut state = Self::new(root, Some(root.join("game-logs")))?;
+        let mut state = Self::new(root, RunMode::Development, Some(root.join("game-logs")))?;
         state.isolated = true;
         Ok(state)
     }
@@ -167,18 +174,36 @@ pub fn local_uid(db: &Database, auth: &AuthStatus, game: Game) -> Result<Option<
     }
 }
 
-/// 查询本地抽卡记录时对应的 UID，没有时返回 `None`。
-///
-/// 优先使用当前账号绑定的角色。没有登录，或登录的账号没有绑定这款游戏的角色时，是最近同步过
-/// 抽卡记录的角色：从游戏缓存同步并不需要登录。
-pub fn local_gacha_uid(
-    db: &Database,
-    auth: &AuthStatus,
-    game: Game,
-) -> Result<Option<String>, DbError> {
-    match auth.uid(game) {
-        Some(uid) => Ok(Some(uid.to_owned())),
-        None => db.last_gacha_uid(game),
+/// 扫码账号用通行证 UID，手动 Cookie 用游戏 UID，未登录的缓存同步共用空键。
+pub fn cooldown_uid(auth: &AuthStatus, game: Game) -> &str {
+    auth.account
+        .as_ref()
+        .map(|a| a.uid.as_str())
+        .or_else(|| auth.uid(game))
+        .unwrap_or_default()
+}
+
+impl AppState {
+    pub fn remember_gacha_uid(&self, auth: &AuthStatus, game: Game, uid: String) {
+        if auth.logged_in && auth.uid(game).is_none() {
+            lock(&self.gacha_uids).insert((game.as_str(), cooldown_uid(auth, game).to_owned()), uid);
+        }
+    }
+
+    pub fn local_gacha_uid(
+        &self,
+        db: &Database,
+        auth: &AuthStatus,
+        game: Game,
+    ) -> Result<Option<String>, DbError> {
+        match auth.uid(game) {
+            Some(uid) => Ok(Some(uid.to_owned())),
+            None if auth.logged_in => {
+                let key = (game.as_str(), cooldown_uid(auth, game).to_owned());
+                Ok(lock(&self.gacha_uids).get(&key).cloned())
+            }
+            None => db.last_gacha_uid(game),
+        }
     }
 }
 

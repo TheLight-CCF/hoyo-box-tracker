@@ -13,6 +13,7 @@ use tauri::{Builder, Runtime};
 
 use crate::{
     error::{CommandError, CommandResult},
+    settings,
     state::AppState,
 };
 
@@ -26,6 +27,14 @@ pub fn register<R: Runtime>(builder: Builder<R>, state: AppState) -> Builder<R> 
             auth::cancel_qr_login,
             auth::get_auth_status,
             auth::logout,
+            settings::get_settings,
+            settings::set_close_behavior,
+            settings::open_data_directory,
+            settings::clear_image_cache,
+            auth::list_accounts,
+            auth::switch_account,
+            auth::set_account_note,
+            auth::remove_account,
             sync::sync_game,
             query::get_box,
             query::get_character_detail,

@@ -138,6 +138,12 @@ pub struct AccountView {
     pub game_roles: Vec<GameRole>,
 }
 
+#[derive(Debug, Serialize)]
+pub struct AccountList {
+    pub active_uid: Option<String>,
+    pub accounts: Vec<AccountView>,
+}
+
 fn mask(value: &str) -> String {
     let chars: Vec<char> = value.chars().collect();
     if chars.len() <= 4 {
@@ -154,6 +160,16 @@ struct CredentialFile {
     /// 当前使用的账号，即最近一次扫码登录的账号。
     active_uid: String,
     mhy_accounts: Vec<MhyAccount>,
+}
+
+impl CredentialFile {
+    // 兼容旧文件没有 active_uid 或指向已不存在账号的情况。
+    fn active_index(&self) -> usize {
+        self.mhy_accounts
+            .iter()
+            .position(|account| account.uid == self.active_uid)
+            .unwrap_or(0)
+    }
 }
 
 /// 凭证文件的读写入口。
@@ -175,12 +191,56 @@ impl CredentialStore {
     pub fn active_account(&self) -> Result<Option<MhyAccount>, StoreError> {
         let _guard = self.guard();
         let file = self.read()?;
-        let index = file
-            .mhy_accounts
-            .iter()
-            .position(|account| account.uid == file.active_uid)
-            .unwrap_or(0);
+        let index = file.active_index();
         Ok(file.mhy_accounts.into_iter().nth(index))
+    }
+
+    pub fn list_accounts(&self) -> Result<AccountList, AuthError> {
+        let _guard = self.guard();
+        let file = self.read()?;
+        let active = file.mhy_accounts.get(file.active_index());
+        Ok(AccountList {
+            active_uid: active.map(|a| a.uid.clone()),
+            accounts: file.mhy_accounts.iter().map(MhyAccount::view).collect(),
+        })
+    }
+
+    pub fn switch_account(&self, uid: &str) -> Result<(), AuthError> {
+        self.edit_accounts(uid, |file, index| {
+            file.active_uid.clone_from(&file.mhy_accounts[index].uid);
+        })
+    }
+
+    pub fn remove_account(&self, uid: &str) -> Result<(), AuthError> {
+        self.edit_accounts(uid, |file, index| {
+            file.mhy_accounts.remove(index);
+            if !file.mhy_accounts.iter().any(|a| a.uid == file.active_uid) {
+                file.active_uid = file.mhy_accounts.first()
+                    .map(|a| a.uid.clone())
+                    .unwrap_or_default();
+            }
+        })
+    }
+
+    fn edit_accounts(
+        &self,
+        uid: &str,
+        edit: impl FnOnce(&mut CredentialFile, usize),
+    ) -> Result<(), AuthError> {
+        let mut login = self.guard();
+        let mut file = self.read()?;
+        let index = file.mhy_accounts.iter()
+            .position(|a| a.uid == uid)
+            .ok_or(AuthError::AccountNotFound)?;
+        edit(&mut file, index);
+        self.write(&file)?;
+        *login = None;
+        Ok(())
+    }
+
+    pub fn set_account_note(&self, uid: &str, note: String) -> Result<(), AuthError> {
+        self.update(uid, None, |a| a.note = note)?.ok_or(AuthError::AccountNotFound)?;
+        Ok(())
     }
 
     pub fn account(&self, uid: &str) -> Result<Option<MhyAccount>, StoreError> {
@@ -410,6 +470,28 @@ pub(crate) mod tests {
             is_chosen,
             ..GameRole::default()
         }
+    }
+
+    #[test]
+    fn manage_saved_accounts() {
+        let temp = TempStore::new();
+        temp.write_accounts(&[account("1"), account("2"), account("3")]);
+        let store = &temp.store;
+        assert_eq!(store.list_accounts().unwrap().active_uid.as_deref(), Some("1"));
+        store.switch_account("3").unwrap();
+        store.set_account_note("1", "备用".into()).unwrap();
+        store.remove_account("2").unwrap();
+        let list = store.list_accounts().unwrap();
+        assert_eq!(list.active_uid.as_deref(), Some("3"));
+        assert_eq!(list.accounts[0].note, "备用");
+        assert!(!serde_json::to_string(&list).unwrap().contains("SECRET"));
+        assert!(store.switch_account("2").is_err());
+        assert!(store.remove_account("2").is_err());
+        assert!(store.set_account_note("2", String::new()).is_err());
+        store.remove_account("3").unwrap();
+        assert_eq!(store.active_account().unwrap().unwrap().uid, "1");
+        store.remove_account("1").unwrap();
+        assert!(store.list_accounts().unwrap().active_uid.is_none());
     }
 
     #[test]

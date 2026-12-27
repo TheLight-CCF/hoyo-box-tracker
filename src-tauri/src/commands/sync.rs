@@ -73,7 +73,7 @@ pub(super) async fn sync(
     game: Game,
     fetch: impl Future<Output = Result<AccountSnapshot, SyncError>>,
 ) -> CommandResult<SyncResult> {
-    let permit = state.cooldown.acquire(game)?;
+    let permit = state.cooldown.acquire(game, crate::state::cooldown_uid(&state.auth_status()?, game))?;
     // 先确认数据库可用，避免向米游社发出请求之后才发现无法保存。
     state.with_db(|_| Ok::<_, DbError>(()))?;
     let snapshot = fetch.await.inspect_err(|err| {

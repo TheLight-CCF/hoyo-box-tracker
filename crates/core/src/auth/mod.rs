@@ -34,7 +34,7 @@ pub use self::device::Device;
 #[cfg(test)]
 pub(crate) use self::store::tests as store_tests;
 pub use self::store::{
-    AccountView, CredentialStore, DEFAULT_CREDENTIALS_PATH, MhyAccount, StoreError,
+    AccountList, AccountView, CredentialStore, DEFAULT_CREDENTIALS_PATH, MhyAccount, StoreError,
 };
 use crate::{
     config::AppConfig,

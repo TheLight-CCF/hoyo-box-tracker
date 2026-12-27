@@ -6,11 +6,17 @@
 mod commands;
 mod cooldown;
 mod error;
+mod settings;
 mod state;
 
 use std::{error::Error, io, process::ExitCode};
 
-use hoyo_box_core::{gacha_cache::default_log_root, paths::app_root};
+use hoyo_box_core::{gacha_cache::default_log_root, paths::app_location};
+use tauri::{
+    Manager, WindowEvent,
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
 use tracing_subscriber::EnvFilter;
 
 use crate::state::AppState;
@@ -34,7 +40,53 @@ fn main() -> ExitCode {
 
 fn run() -> Result<(), Box<dyn Error>> {
     // 在此完成可能失败的初始化，不要放进 Tauri 的 setup 钩子：钩子返回错误会导致 panic。
-    let state = AppState::new(&app_root()?, default_log_root())?;
-    commands::register(tauri::Builder::default(), state).run(tauri::generate_context!())?;
+    let (root, mode) = app_location()?;
+    let state = AppState::new(&root, mode, default_log_root())?;
+    let app = commands::register(tauri::Builder::default(), state)
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && let WindowEvent::CloseRequested { api, .. } = event
+                && window.state::<AppState>().settings.close_behavior() == settings::CloseBehavior::Tray
+                && window.hide().is_ok()
+            {
+                api.prevent_close();
+                window.state::<AppState>().cancel_qr_login(None);
+            }
+        })
+        .build(tauri::generate_context!())?;
+    let show = MenuItem::with_id(&app, "show", "显示主窗口", true, None::<&str>)?;
+    let quit = MenuItem::with_id(&app, "quit", "退出", true, None::<&str>)?;
+    let menu = Menu::with_items(&app, &[&show, &quit])?;
+    let icon = app.default_window_icon().ok_or_else(|| io::Error::other("缺少窗口图标"))?;
+    let _tray = TrayIconBuilder::new()
+        .icon(icon.clone())
+        .tooltip("Hoyo Box Tracker")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => restore_main(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                restore_main(tray.app_handle());
+            }
+        })
+        .build(&app)?;
+    app.run(|_, _| {});
     Ok(())
+}
+
+fn restore_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
 }

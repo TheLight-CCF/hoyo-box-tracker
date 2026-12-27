@@ -304,45 +304,6 @@ main {
     font-weight: 400;
     font-size: 12px;
 
-    + p {
-      margin-top: -8px;
-      font-weight: 600;
-      font-size: 15px;
-    }
-  }
-
-  section {
-    display: grid;
-    grid-template-columns: auto 1fr;
-    gap: 2px 12px;
-    padding: 8px 10px;
-    border: 1px solid var(--line);
-    border-left: 2px solid var(--accent);
-    border-radius: 6px;
-    background: var(--surface-1);
-
-    h3 {
-      color: var(--accent);
-    }
-
-    > :nth-child(even) {
-      text-align: right;
-    }
-
-    > p {
-      color: var(--text-2);
-      font-size: 12px;
-    }
-
-    .selectable {
-      color: var(--text);
-      font-size: 13px;
-    }
-
-    .muted {
-      grid-column: 1 / -1;
-      color: var(--text-3);
-    }
   }
 
   > .muted {

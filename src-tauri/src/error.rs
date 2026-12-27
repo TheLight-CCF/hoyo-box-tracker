@@ -40,6 +40,8 @@ pub enum CommandError {
     NoSnapshot(Game),
     #[error("本地数据中没有 ID 为 {0} 的角色")]
     CharacterNotFound(u32),
+    #[error("数据目录操作失败：{0}")]
+    DataDirectory(io::Error),
     #[error("文件保存失败，请检查所选位置能否写入：{0}")]
     FileWrite(#[from] io::Error),
 }
@@ -59,6 +61,7 @@ impl CommandError {
             Self::SyncInProgress(_) => "SYNC_IN_PROGRESS",
             Self::NoSnapshot(_) => "NO_SNAPSHOT",
             Self::CharacterNotFound(_) => "CHARACTER_NOT_FOUND",
+            Self::DataDirectory(_) => "DATA_DIRECTORY",
             Self::FileWrite(_) => "FILE_WRITE",
         }
     }

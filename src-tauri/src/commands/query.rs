@@ -183,7 +183,7 @@ pub fn get_status(state: State<'_, AppState>) -> CommandResult<AppStatus> {
             };
             Ok(GameStatus {
                 last_synced_at,
-                cooldown_secs: state.cooldown.remaining_secs(game),
+                cooldown_secs: state.cooldown.remaining_secs(game, crate::state::cooldown_uid(&auth, game)),
             })
         };
         Ok(AppStatus {

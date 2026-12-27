@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="styles/shell.css" />
     <link rel="stylesheet" href="styles/components.css" />
     <link rel="stylesheet" href="styles/views.css" />
+    <link rel="stylesheet" href="styles/settings.css" />
     <script type="module" src="main.js"></script>
   </head>
   <body>
@@ -32,6 +33,10 @@
       </symbol>
       <symbol id="icon-export" viewBox="0 0 24 24">
         <path d="M5.5 5h13A1.5 1.5 0 0 1 20 6.5v8a1.5 1.5 0 0 1-1.5 1.5H12l-4.5 4v-4h-2A1.5 1.5 0 0 1 4 14.5v-8A1.5 1.5 0 0 1 5.5 5ZM8 9h8M8 12.2h5" />
+      </symbol>
+      <symbol id="icon-settings" viewBox="0 0 24 24">
+        <path d="M3 7h4m4 0h10M3 17h10m4 0h4" />
+        <circle cx="9" cy="7" r="2.3" /><circle cx="15" cy="17" r="2.3" />
       </symbol>
       <symbol id="icon-account" viewBox="0 0 24 24">
         <circle cx="12" cy="8.5" r="3.7" />
@@ -108,7 +113,10 @@
           </div>
         </div>
       </section>
-      <button class="rail-end" popovertarget="account">
+      <button class="rail-end" id="settings-switch">
+        <svg class="icon"><use href="#icon-settings" /></svg>设置
+      </button>
+      <button popovertarget="account">
         <svg class="icon"><use href="#icon-account" /></svg>账号
       </button>
     </nav>
@@ -125,7 +133,7 @@
 
     <main></main>
 
-    <aside id="account" class="account" popover aria-label="账号与本地数据"></aside>
+    <aside id="account" class="account" popover aria-label="快速切换账号"></aside>
 
     <dialog id="login" class="login" aria-labelledby="login-title">
       <h2 id="login-title">米游社扫码登录</h2>

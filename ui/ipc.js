@@ -32,3 +32,12 @@ export const exportAiContext = (game) => invoke("export_ai_context", { game });
 export const saveAiContext = (game, defaultName) =>
   invoke("save_ai_context", { game, default_name: defaultName });
 export const logout = () => invoke("logout");
+
+export const listAccounts = () => invoke("list_accounts");
+export const switchAccount = (uid) => invoke("switch_account", { uid });
+export const setAccountNote = (uid, note) => invoke("set_account_note", { uid, note });
+export const removeAccount = (uid) => invoke("remove_account", { uid });
+export const getSettings = () => invoke("get_settings");
+export const setCloseBehavior = (behavior) => invoke("set_close_behavior", { behavior });
+export const openDataDirectory = () => invoke("open_data_directory");
+export const clearImageCache = () => invoke("clear_image_cache");

@@ -78,3 +78,23 @@ pub fn logout(state: State<'_, AppState>) -> CommandResult<()> {
     state.cancel_qr_login(None);
     Ok(state.auth.logout()?)
 }
+
+#[tauri::command(async)]
+pub fn list_accounts(state: State<'_, AppState>) -> CommandResult<hoyo_box_core::auth::AccountList> {
+    Ok(state.auth.store().list_accounts()?)
+}
+
+#[tauri::command(async)]
+pub fn switch_account(state: State<'_, AppState>, uid: String) -> CommandResult<()> {
+    Ok(state.auth.store().switch_account(&uid)?)
+}
+
+#[tauri::command(async)]
+pub fn set_account_note(state: State<'_, AppState>, uid: String, note: String) -> CommandResult<()> {
+    Ok(state.auth.store().set_account_note(&uid, note)?)
+}
+
+#[tauri::command(async)]
+pub fn remove_account(state: State<'_, AppState>, uid: String) -> CommandResult<()> {
+    Ok(state.auth.store().remove_account(&uid)?)
+}

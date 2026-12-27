@@ -50,7 +50,9 @@ export function createWorkspace(game, session) {
      * 重新读取本地数据，返回数据所属的 UID。从未同步过或读取失败时，展示 `emptyNotice()` 或
      * `errorNotice(err)` 返回的提示。
      */
-    async refresh({ emptyNotice, errorNotice }) {
+    get syncing() { return views.gacha.syncing; },
+
+    async refresh({ emptyNotice, errorNotice, allViews }) {
       let uid = null;
       try {
         const data = await getBox(game);
@@ -61,6 +63,10 @@ export function createWorkspace(game, session) {
         views.box.showNotice(errorNotice(err));
       }
       await inspector.refresh(views.box.character);
+      if (allViews) {
+        await Promise.all([views.events.load(), views.gacha.load(), views.export.load()]);
+        return uid;
+      }
       outdated.add("events").add("gacha").add("export");
       await show(current);
       return uid;

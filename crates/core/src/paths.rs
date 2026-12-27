@@ -12,11 +12,23 @@ pub const PORTABLE_MARKER: &str = ".portable";
 /// 修改时须同步 `src-tauri/nsis/hooks.nsh`。
 const APP_DATA_DIR: &str = "hoyo-box-tracker";
 
-/// 当前程序的 `data/` 与 `.env` 所在的目录，规则见 [`resolve_root`]。
+/// 当前程序的 `data/` 与 `.env` 所在的目录，规则见 [`app_location`]。
 pub fn app_root() -> io::Result<PathBuf> {
+    Ok(app_location()?.0)
+}
+
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    Portable,
+    Development,
+    Installed,
+}
+
+pub fn app_location() -> io::Result<(PathBuf, RunMode)> {
     let exe = env::current_exe()?;
     let app_data = env::var_os("APPDATA").map(PathBuf::from);
-    resolve_root(exe.parent().unwrap_or(&exe), app_data.as_deref())
+    resolve_location(exe.parent().unwrap_or(&exe), app_data.as_deref())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "找不到 %APPDATA% 目录"))
 }
 
@@ -29,16 +41,16 @@ pub fn app_root() -> io::Result<PathBuf> {
 /// 3. 安装版：`%APPDATA%\hoyo-box-tracker`。安装目录可能没有写入权限，升级时也会被覆盖。
 ///
 /// 只有安装版需要 `app_data`，此时它缺失或不是绝对路径则返回 `None`。
-fn resolve_root(exe_dir: &Path, app_data: Option<&Path>) -> Option<PathBuf> {
+fn resolve_location(exe_dir: &Path, app_data: Option<&Path>) -> Option<(PathBuf, RunMode)> {
     if exe_dir.join(PORTABLE_MARKER).is_file() {
-        return Some(exe_dir.to_owned());
+        return Some((exe_dir.to_owned(), RunMode::Portable));
     }
     if let Some(project) = project_root(exe_dir) {
-        return Some(project.to_owned());
+        return Some((project.to_owned(), RunMode::Development));
     }
     app_data
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(APP_DATA_DIR))
+        .map(|dir| (dir.join(APP_DATA_DIR), RunMode::Installed))
 }
 
 fn project_root(exe_dir: &Path) -> Option<&Path> {
@@ -62,6 +74,10 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    fn resolve_root(exe_dir: &Path, app_data: Option<&Path>) -> Option<PathBuf> {
+        resolve_location(exe_dir, app_data).map(|location| location.0)
+    }
 
     /// 临时目录，测试结束后自动删除。
     struct TempDir(PathBuf);

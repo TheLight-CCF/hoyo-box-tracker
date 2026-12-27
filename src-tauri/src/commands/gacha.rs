@@ -23,7 +23,7 @@ use super::{
 };
 use crate::{
     error::{CommandError, CommandResult},
-    state::{AppState, local_gacha_uid},
+    state::AppState,
 };
 
 /// `added` 与 `total` 的单位取决于 `source`：`miyoushe` 只提供五星，其余来源提供逐条的记录。
@@ -50,7 +50,7 @@ pub fn get_gacha_summary(state: State<'_, AppState>, game: String) -> CommandRes
     let game = parse_game(&game)?;
     let auth = state.auth_status()?;
     let (uid, latest) = state.with_db(|db| {
-        let Some(uid) = local_gacha_uid(db, &auth, game)? else {
+        let Some(uid) = state.local_gacha_uid(db, &auth, game)? else {
             return Ok::<_, DbError>((None, None));
         };
         let latest = db.latest_gacha_data(game, &uid)?;
@@ -65,7 +65,7 @@ pub fn get_gacha_summary(state: State<'_, AppState>, game: String) -> CommandRes
         game,
         uid,
         last_synced_at,
-        cooldown_secs: state.gacha_cooldown.remaining_secs(game),
+        cooldown_secs: state.gacha_cooldown.remaining_secs(game, crate::state::cooldown_uid(&auth, game)),
         pools: match data {
             Some(GachaData::Records(records)) => {
                 summarize_gacha(game, &records, &characters, &weapons)
@@ -121,7 +121,8 @@ pub(super) async fn sync<F>(
 where
     F: Future<Output = Result<GachaFetch, SyncError>>,
 {
-    let permit = state.gacha_cooldown.acquire(game)?;
+    let auth = state.auth_status()?;
+    let permit = state.gacha_cooldown.acquire(game, crate::state::cooldown_uid(&auth, game))?;
     let mut cutoffs = state.with_db(|db| {
         Ok::<_, DbError>(GachaCutoffs {
             records: db.latest_gacha_ids(game)?,
@@ -147,7 +148,14 @@ where
         GachaFetch::Records { .. } => Vec::new(),
     };
     let synced_at = now_millis();
+    let uid = match &fetched {
+        GachaFetch::FiveStars(data) => Some(data.uid.clone()),
+        GachaFetch::Records { fetched, .. } => fetched.uid.clone(),
+    };
     let (added, total) = save(state, game, synced_at, fetched)?;
+    if let Some(uid) = uid {
+        state.remember_gacha_uid(&auth, game, uid);
+    }
     tracing::info!(
         game = game.as_str(),
         ?source,

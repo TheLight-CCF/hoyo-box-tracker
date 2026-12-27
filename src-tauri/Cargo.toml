@@ -12,13 +12,13 @@ hoyo-box-core.workspace = true
 qrcode.workspace = true
 rfd = { version = "0.18.0", default-features = false }
 serde.workspace = true
-tauri = { version = "2.13.1", features = [] }
+serde_json.workspace = true
+tauri = { version = "2.13.1", features = ["tray-icon"] }
 thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tauri = { version = "2.13.1", features = ["test"] }
 tokio.workspace = true
-uuid.workspace = true

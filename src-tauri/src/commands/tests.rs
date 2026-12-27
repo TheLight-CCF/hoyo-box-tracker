@@ -1356,3 +1356,75 @@ async fn unusable_database_is_reported_and_recoverable() {
     assert_eq!(status["db"]["snapshots"], 0);
     assert_eq!(status["genshin"]["cooldown_secs"], 0);
 }
+
+#[test]
+fn account_management_ipc_is_redacted_and_scopes_cooldowns() {
+    let app = TestApp::new().log_in();
+    let mut file: Value = serde_json::from_slice(&fs::read(app.credentials()).unwrap()).unwrap();
+    let mut other = file["mhy_accounts"][0].clone();
+    other["uid"] = json!("2");
+    other["game_roles"] = json!([]);
+    file["mhy_accounts"].as_array_mut().unwrap().push(other);
+    fs::write(app.credentials(), file.to_string()).unwrap();
+    for channel in [&app.state().cooldown, &app.state().gacha_cooldown] {
+        channel.acquire(Game::Genshin, "1").unwrap().start_cooldown();
+    }
+    app.ok("set_account_note", json!({"uid":"2", "note":"小号"}));
+    let list = app.ok("list_accounts", json!({}));
+    assert!(!list.to_string().contains("SECRET"));
+    assert_eq!(list["accounts"][1]["note"], "小号");
+    assert_eq!(list["active_uid"], "1");
+    let auth = app.state().auth_status().unwrap();
+    app.state().remember_gacha_uid(&auth, Game::StarRail, UID.to_owned());
+    let star_uid = || app.ok("get_gacha_summary", json!({"game":"starrail"}))["uid"].clone();
+    assert_eq!(star_uid(), UID);
+    app.ok("switch_account", json!({"uid":"2"}));
+    assert_eq!(star_uid(), Value::Null);
+    assert_eq!(app.ok("get_status", json!({}))["genshin"]["cooldown_secs"], 0);
+    assert_eq!(app.ok("get_gacha_summary", json!({"game":"genshin"}))["cooldown_secs"], 0);
+    app.ok("remove_account", json!({"uid":"2"}));
+    assert_eq!(star_uid(), UID);
+    assert_eq!(app.ok("list_accounts", json!({}))["active_uid"], "1");
+    assert!(app.ok("get_status", json!({}))["genshin"]["cooldown_secs"].as_u64().unwrap() > 0);
+    assert!(app.ok("get_gacha_summary", json!({"game":"genshin"}))["cooldown_secs"].as_u64().unwrap() > 0);
+    assert_eq!(app.invoke("switch_account", json!({"uid":"2"})).unwrap_err()["code"], "ACCOUNT_NOT_FOUND");
+}
+
+#[test]
+fn settings_round_trip_and_corruption_fallback() {
+    let app = TestApp::new();
+    let load = || AppState::isolated(&app.root).unwrap().settings.close_behavior();
+    use crate::settings::CloseBehavior;
+    assert_eq!(load(), CloseBehavior::Exit);
+    app.ok("set_close_behavior", json!({"behavior":"tray"}));
+    assert_eq!(load(), CloseBehavior::Tray);
+    assert_eq!(app.ok("get_settings", json!({}))["close_behavior"], "tray");
+    assert_eq!(TestApp::new().state().settings.close_behavior(), CloseBehavior::Exit);
+    app.ok("set_close_behavior", json!({"behavior":"exit"}));
+    assert_eq!(load(), CloseBehavior::Exit);
+    for bad in ["{", r#"{"close_behavior":"unknown"}"#] {
+        fs::write(app.root.join("data/settings.json"), bad).unwrap();
+        assert_eq!(load(), CloseBehavior::Exit);
+    }
+}
+
+#[test]
+fn cache_cleanup_only_removes_known_image_files() {
+    let app = TestApp::new().log_in();
+    let data = app.root.join("data");
+    let keep = ["tracker.db", "tracker.db-wal", "avatars/genshin/mine.png", "avatars/genshin/1.txt", "avatars/other/1.png", "1.png"];
+    let images = ["avatars/genshin/1.png", "avatars/starrail/items/2.png"];
+    for file in keep.into_iter().chain(images) {
+        let path = data.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"test").unwrap();
+    }
+    let stats = app.ok("get_settings", json!({}));
+    assert_eq!(stats["images"], json!({"files":2, "bytes":8}));
+    assert_eq!(stats["database"], json!({"files":2, "bytes":8}));
+    assert_eq!(app.ok("clear_image_cache", json!({"path":data})), 2);
+    assert_eq!(app.ok("clear_image_cache", json!({})), 0);
+    for file in keep {assert_eq!(fs::read(data.join(file)).unwrap(), b"test");}
+    for file in images {assert!(!data.join(file).exists());}
+    assert_eq!(app.ok("list_accounts", json!({}))["active_uid"], "1");
+}

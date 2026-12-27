@@ -4,6 +4,7 @@ import { formatTime, h, notice } from "./dom.js";
 import { GAMES } from "./games.js";
 import * as backend from "./ipc.js";
 import { logIn } from "./login.js";
+import { createSettings } from "./settings.js";
 import { toast } from "./toast.js";
 import { createWorkspace } from "./workspace.js";
 
@@ -27,7 +28,25 @@ const session = {
   canFixByLogin: (code) => LOGIN_ERRORS.includes(code) && !usesEnvCookie(),
 };
 
-const workspaces = Object.fromEntries(NAMES.map((game) => [game, createWorkspace(game, session)]));
+const workspaces = {};
+const settings = createSettings({
+  login: startLogin,
+  change: changeAccount,
+  manage: () => navigate({ view: "settings" }),
+  usesEnvCookie,
+});
+let changingAccount = false;
+let generation = 0;
+
+function resetWorkspaces() {
+  generation++;
+  for (const name of NAMES) {
+    delete localUids[name];
+    delete cooldownEnds[name];
+    workspaces[name] = createWorkspace(name, session);
+  }
+  $("main").replaceChildren(settings.element, ...NAMES.map((name) => workspaces[name].element));
+}
 /** 各游戏本地数据所属的 UID。退出登录后仍会展示最近同步过的账号。 */
 const localUids = {};
 /** 各游戏冷却结束的时刻。 */
@@ -42,14 +61,19 @@ let view = "box";
 // —— 导航 ——
 
 function navigate(target) {
+  $("#account").hidePopover();
+  if (view === "settings" && !target.view && target.game) target.view = "box";
   ({ game, view } = { game, view, ...target });
   localStorage.setItem(LAST_GAME, game);
   document.documentElement.dataset.game = game;
   renderNavigation();
   for (const [name, workspace] of Object.entries(workspaces)) {
-    workspace.element.hidden = name !== game;
+    workspace.element.hidden = view === "settings" || name !== game;
   }
+  settings.element.hidden = view !== "settings";
+  $("#settings-switch").ariaCurrent = view === "settings" ? "page" : null;
   renderCommandBar();
+  if (view === "settings") return settings.load();
   return workspaces[game].show(view);
 }
 
@@ -68,6 +92,13 @@ function renderNavigation() {
 }
 
 function renderCommandBar() {
+  for (const item of document.querySelectorAll(".command-bar > :not(h1)")) {
+    item.hidden = view === "settings";
+  }
+  if (view === "settings") {
+    $("#game-name").textContent = "设置";
+    return;
+  }
   const role = status?.auth[game];
   const uid = localUids[game] ?? role?.game_uid;
   $("#game-name").textContent = GAMES[game].name;
@@ -91,7 +122,7 @@ let cooldownTimer;
 
 const isLoggedOut = () => status?.auth.logged_in === false;
 /** 设置了 .env 中的 Cookie 时没有账号信息，扫码登录也不会生效。 */
-const usesEnvCookie = () => Boolean(status?.auth.logged_in && !status.auth.account);
+function usesEnvCookie() { return Boolean(status?.auth.logged_in && !status.auth.account); }
 
 /** 冷却期间每秒刷新一次倒计时，只在本地计时，不会查询后端。 */
 function renderSyncButtons() {
@@ -152,24 +183,32 @@ function describeReport({ game, error, events, new_snapshot }) {
 // —— 本地数据 ——
 
 async function refreshStatus() {
+  const current = generation;
   try {
-    status = await backend.getStatus();
+    const next = await backend.getStatus();
+    if (current !== generation) return;
+    status = next;
     for (const name of NAMES) {
       cooldownEnds[name] = performance.now() + status[name].cooldown_secs * 1000;
     }
   } catch {
+    if (current !== generation) return;
     // 角色列表读取的是同样的数据，由它展示失败的原因。
     status = null;
   }
   renderCommandBar();
 }
 
-async function refreshWorkspaces(names = NAMES) {
+async function refreshWorkspaces(names = NAMES, allViews = false) {
+  const current = generation;
   for (const name of names) {
-    localUids[name] = await workspaces[name].refresh({
+    const uid = await workspaces[name].refresh({
+      allViews,
       emptyNotice: () => emptyNotice(name),
       errorNotice,
     });
+    if (current !== generation) return;
+    localUids[name] = uid;
   }
   renderCommandBar();
 }
@@ -194,92 +233,41 @@ function emptyNotice(name) {
 function errorNotice({ code, message }) {
   const clear =
     code === "CREDENTIAL_STORE" &&
-    h("button", { class: "button", onclick: confirmLogout }, "清除登录凭证");
+    h("button", { class: "button", onclick: settings.confirmLogout }, "清除登录凭证");
   return notice("读取本地数据失败", message, clear);
 }
 
 // —— 账号 ——
 
-function renderAccount() {
-  const panel = $("#account");
-  if (!status) {
-    panel.replaceChildren(h("p", {}, "暂时无法读取本地状态，原因见角色列表。"));
+function startLogin() {
+  return changeAccount(logIn);
+}
+
+async function changeAccount(action) {
+  if (changingAccount) return;
+  $("#account").hidePopover();
+  if (syncing.size || Object.values(workspaces).some((workspace) => workspace.syncing)) {
+    toast("请等待本次同步完成后再操作账号");
     return;
   }
-  const { auth, db } = status;
-  const fromEnv = usesEnvCookie();
-  const name = fromEnv ? "使用 .env 中的 Cookie" : auth.account?.name || "已登录";
-  panel.replaceChildren(
-    h("h2", {}, "米游社账号"),
-    h("p", { class: "selectable" }, auth.logged_in ? name : "未登录"),
-    ...NAMES.map(roleEntry),
-    h(
-      "p",
-      { class: "muted" },
-      `本地保存 ${db.snapshots} 份快照、${db.events} 条变更，共 ${formatSize(db.size_bytes)}`,
-    ),
-    fromEnv
-      ? h("p", { class: "muted" }, "要改用扫码登录，请先清空 .env 中的 MYS_COOKIE。")
-      : h(
-          "footer",
-          {},
-          auth.logged_in
-            ? [
-                h("button", { class: "button", onclick: confirmLogout }, "退出登录"),
-                h("button", { class: "button", onclick: startLogin }, "更换账号"),
-              ]
-            : h("button", { class: "button primary", onclick: startLogin }, "扫码登录"),
-        ),
-  );
-}
-
-function roleEntry(name) {
-  const role = status.auth[name];
-  const uid = role?.game_uid ?? localUids[name];
-  const facts = role && [role.nickname, role.region_name, role.level > 0 && `Lv.${role.level}`];
-  return h(
-    "section",
-    { "data-game": name },
-    h("h3", {}, GAMES[name].name),
-    h("p", { class: "selectable" }, uid ?? (isLoggedOut() ? "–" : "未绑定国服角色")),
-    facts && h("p", {}, facts.filter(Boolean).join(" · ")),
-    h("p", { class: "muted" }, describeSyncTime(name)),
-  );
-}
-
-function formatSize(bytes) {
-  return bytes < 1024 * 1024
-    ? `${Math.ceil(bytes / 1024)} KB`
-    : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
-}
-
-async function startLogin() {
-  $("#account").hidePopover();
-  const account = await logIn();
-  if (!account) return;
-  await refreshStatus();
-  await refreshWorkspaces();
-  toast(`已登录${account.name}，可以开始同步了`);
-}
-
-function confirmLogout() {
-  $("#account").hidePopover();
-  const dialog = $("#logout");
-  dialog.returnValue = "";
-  dialog.showModal();
-}
-
-$("#logout").addEventListener("close", async ({ currentTarget }) => {
-  if (currentTarget.returnValue !== "confirm") return;
+  changingAccount = true;
+  $("main").inert = $(".command-bar").inert = $(".rail").inert = true;
   try {
-    await backend.logout();
-    toast("已退出登录，本机的登录凭证已删除");
+    const result = await action();
+    if (action === logIn && !result) return;
+    status = null;
+    resetWorkspaces();
+    await refreshStatus();
+    await navigate({});
+    await refreshWorkspaces([game, ...NAMES.filter((name) => name !== game)], true);
+    toast(action === logIn ? "扫码登录成功" : "账号已更新");
   } catch (err) {
     toast(err.message, { error: true });
+  } finally {
+    changingAccount = false;
+    $("main").inert = $(".command-bar").inert = $(".rail").inert = false;
   }
-  await refreshStatus();
-  await refreshWorkspaces();
-});
+}
 
 // —— 事件 ——
 
@@ -291,13 +279,13 @@ for (const button of document.querySelectorAll("[data-view-switch]")) {
     navigate({ game: button.dataset.gameTarget, view: button.dataset.viewSwitch }),
   );
 }
-$("#account").addEventListener("beforetoggle", renderAccount);
+$("#settings-switch").addEventListener("click", () => navigate({ view: "settings" }));
 $("#sync").addEventListener("click", () => (isLoggedOut() ? startLogin() : sync(game)));
 $("#sync-all").addEventListener("click", () => sync("all"));
 
 document.addEventListener("keydown", (event) => {
   // 输入法组字期间，Esc 等按键属于输入法。
-  if (event.isComposing) return;
+  if (event.isComposing || changingAccount || view === "settings") return;
   // 对话框与账号面板自行处理 Esc，打开期间不响应其他快捷键。
   if (document.querySelector("dialog[open], :popover-open")) return;
   const typing = event.target.matches("input");
@@ -324,7 +312,7 @@ document.addEventListener("contextmenu", (event) => {
   if (!canCopy && !event.target.closest("input")) event.preventDefault();
 });
 
-$("main").append(...NAMES.map((name) => workspaces[name].element));
+resetWorkspaces();
 navigate({});
 await refreshStatus();
 // 先读取当前的游戏，尽快显示内容。

@@ -12,7 +12,7 @@ use hoyo_box_core::{
 
 use crate::{
     error::CommandResult,
-    state::{AppState, local_gacha_uid},
+    state::AppState,
 };
 
 /// 角色同步之后调用：补齐最新快照中的头像，以及装备着的武器 / 光锥的图标。
@@ -58,7 +58,7 @@ fn register(state: &AppState, game: Game, icons: &[(String, u32)]) {
 pub(super) fn missing_genshin_weapons(state: &AppState) -> CommandResult<BTreeSet<String>> {
     let game = Game::Genshin;
     let auth = state.auth_status()?;
-    let data = state.with_db(|db| match local_gacha_uid(db, &auth, game)? {
+    let data = state.with_db(|db| match state.local_gacha_uid(db, &auth, game)? {
         Some(uid) => db.latest_gacha_data(game, &uid),
         None => Ok(None),
     })?;

@@ -154,7 +154,7 @@ export function createGacha(game, session) {
     );
   }
 
-  return { element: h("div", { class: "view" }, toolbar, pane), load };
+  return { element: h("div", { class: "view" }, toolbar, pane), load, get syncing() { return syncing; } };
 }
 
 /** 米游社只提供五星，因此新增的以五星计、总数以抽数计；其他来源是逐条的记录，都以条计。 */

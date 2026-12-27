@@ -1,7 +1,8 @@
 //! 同步冷却锁，防止误触造成的重复拉取。只存在于内存中，各游戏互不影响。
 
 use std::{
-    sync::Mutex,
+    collections::HashMap,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -23,17 +24,18 @@ enum Slot {
     CoolingUntil(Instant),
 }
 
+type Slots = HashMap<(&'static str, String), Arc<Mutex<Slot>>>;
+
 #[derive(Default)]
 pub struct CooldownLock {
-    genshin: Mutex<Slot>,
-    starrail: Mutex<Slot>,
+    slots: Mutex<Slots>,
 }
 
 impl CooldownLock {
     /// 申请同步某款游戏，须在发出任何请求之前调用。正在同步或仍在冷却时拒绝。
-    pub fn acquire(&self, game: Game) -> CommandResult<SyncPermit<'_>> {
-        let slot = self.slot(game);
-        let mut current = lock(slot);
+    pub fn acquire(&self, game: Game, uid: &str) -> CommandResult<SyncPermit> {
+        let slot = self.slot(game, uid);
+        let mut current = lock(&slot);
         if let Slot::Syncing = *current {
             return Err(CommandError::SyncInProgress(game));
         }
@@ -45,19 +47,20 @@ impl CooldownLock {
             });
         }
         *current = Slot::Syncing;
+        drop(current);
         Ok(SyncPermit { slot })
     }
 
     /// 剩余的冷却秒数，向上取整；不在冷却中时为 0。
-    pub fn remaining_secs(&self, game: Game) -> u64 {
-        remaining_secs(&lock(self.slot(game)))
+    pub fn remaining_secs(&self, game: Game, uid: &str) -> u64 {
+        remaining_secs(&lock(&self.slot(game, uid)))
     }
 
-    fn slot(&self, game: Game) -> &Mutex<Slot> {
-        match game {
-            Game::Genshin => &self.genshin,
-            Game::StarRail => &self.starrail,
-        }
+    fn slot(&self, game: Game, uid: &str) -> Arc<Mutex<Slot>> {
+        lock(&self.slots)
+            .entry((game.as_str(), uid.to_owned()))
+            .or_default()
+            .clone()
     }
 }
 
@@ -73,20 +76,20 @@ fn remaining_secs(slot: &Slot) -> u64 {
 ///
 /// 没有调用 [`start_cooldown`](Self::start_cooldown) 就释放，说明拉取失败或中途取消，不进入冷却。
 #[must_use]
-pub struct SyncPermit<'a> {
-    slot: &'a Mutex<Slot>,
+pub struct SyncPermit {
+    slot: Arc<Mutex<Slot>>,
 }
 
-impl SyncPermit<'_> {
+impl SyncPermit {
     /// 拉取成功后调用。
     pub fn start_cooldown(self) {
-        *lock(self.slot) = Slot::CoolingUntil(Instant::now() + COOLDOWN);
+        *lock(&self.slot) = Slot::CoolingUntil(Instant::now() + COOLDOWN);
     }
 }
 
-impl Drop for SyncPermit<'_> {
+impl Drop for SyncPermit {
     fn drop(&mut self) {
-        let mut slot = lock(self.slot);
+        let mut slot = lock(&self.slot);
         if let Slot::Syncing = *slot {
             *slot = Slot::Ready;
         }
@@ -105,45 +108,57 @@ mod tests {
     fn cooldown_starts_only_after_a_successful_fetch() {
         let cooldown = CooldownLock::default();
         // 拉取失败：许可直接释放，可以马上重试。
-        drop(cooldown.acquire(Game::Genshin).unwrap());
-        assert_eq!(cooldown.remaining_secs(Game::Genshin), 0);
+        drop(cooldown.acquire(Game::Genshin, "1").unwrap());
+        assert_eq!(cooldown.remaining_secs(Game::Genshin, "1"), 0);
 
-        cooldown.acquire(Game::Genshin).unwrap().start_cooldown();
-        assert_eq!(cooldown.remaining_secs(Game::Genshin), 60);
+        cooldown.acquire(Game::Genshin, "1").unwrap().start_cooldown();
+        assert_eq!(cooldown.remaining_secs(Game::Genshin, "1"), 60);
         let Err(CommandError::Cooldown {
             retry_after_secs, ..
-        }) = cooldown.acquire(Game::Genshin)
+        }) = cooldown.acquire(Game::Genshin, "1")
         else {
             panic!("冷却期间应当拒绝");
         };
         assert_eq!(retry_after_secs, 60);
 
-        assert_eq!(cooldown.remaining_secs(Game::StarRail), 0);
-        assert_eq!(code(cooldown.acquire(Game::StarRail)), "OK");
+        assert_eq!(cooldown.remaining_secs(Game::StarRail, "1"), 0);
+        assert_eq!(code(cooldown.acquire(Game::StarRail, "1")), "OK");
     }
 
     #[test]
     fn concurrent_sync_of_the_same_game_is_rejected() {
         let cooldown = CooldownLock::default();
-        let permit = cooldown.acquire(Game::Genshin).unwrap();
-        assert_eq!(code(cooldown.acquire(Game::Genshin)), "SYNC_IN_PROGRESS");
-        assert_eq!(code(cooldown.acquire(Game::StarRail)), "OK");
+        let permit = cooldown.acquire(Game::Genshin, "1").unwrap();
+        assert_eq!(code(cooldown.acquire(Game::Genshin, "1")), "SYNC_IN_PROGRESS");
+        assert_eq!(code(cooldown.acquire(Game::StarRail, "1")), "OK");
         drop(permit);
-        assert_eq!(code(cooldown.acquire(Game::Genshin)), "OK");
+        assert_eq!(code(cooldown.acquire(Game::Genshin, "1")), "OK");
+    }
+
+    #[test]
+    fn independent_accounts_and_channels() {
+        let boxes = CooldownLock::default();
+        let gacha = CooldownLock::default();
+        let permit = boxes.acquire(Game::Genshin, "a").unwrap();
+        assert_eq!(code(boxes.acquire(Game::Genshin, "b")), "OK");
+        permit.start_cooldown();
+        assert_eq!(boxes.remaining_secs(Game::Genshin, "a"), 60);
+        assert_eq!(boxes.remaining_secs(Game::Genshin, "b"), 0);
+        assert_eq!(code(gacha.acquire(Game::Genshin, "a")), "OK");
     }
 
     #[test]
     fn cooldown_expires() {
         let cooldown = CooldownLock::default();
         let expire_in = |duration| {
-            *lock(&cooldown.genshin) = Slot::CoolingUntil(Instant::now() + duration);
+            *lock(&cooldown.slot(Game::Genshin, "1")) = Slot::CoolingUntil(Instant::now() + duration);
         };
         expire_in(Duration::from_millis(1500));
-        assert_eq!(cooldown.remaining_secs(Game::Genshin), 2, "向上取整");
-        assert_eq!(code(cooldown.acquire(Game::Genshin)), "SYNC_COOLDOWN");
+        assert_eq!(cooldown.remaining_secs(Game::Genshin, "1"), 2, "向上取整");
+        assert_eq!(code(cooldown.acquire(Game::Genshin, "1")), "SYNC_COOLDOWN");
 
         expire_in(Duration::ZERO);
-        assert_eq!(cooldown.remaining_secs(Game::Genshin), 0);
-        assert_eq!(code(cooldown.acquire(Game::Genshin)), "OK");
+        assert_eq!(cooldown.remaining_secs(Game::Genshin, "1"), 0);
+        assert_eq!(code(cooldown.acquire(Game::Genshin, "1")), "OK");
     }
 }
