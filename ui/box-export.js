@@ -1,14 +1,13 @@
 // 只接收角色概要、日期与本地头像读取函数，不读取账号、UID 或页面内容。
 import { GAMES, activePieces, shortSetName } from "./games.js";
+import { SERIF, checkSize, diamond, label, line, readBitmap, renderPng, shape, sparkle } from "./image-export.js";
+export { localDate } from "./image-export.js";
 
 const CARD = 360;
 const HEIGHT = 226;
 const GAP = 14;
 const MARGIN = 40;
-const SCALE = 2;
 const TAU = Math.PI * 2;
-const SANS = '"Segoe UI", "Microsoft YaHei UI", sans-serif';
-const SERIF = 'Georgia, "STZhongsong", "SimSun", serif';
 const GOLD = {
   background: "#131218", card: "#1b1922", edge: "#65533d", rule: "#493f35",
   accent: "#f1ce8d", light: "#fff2d9", muted: "#bab0a3", tag: "#403325",
@@ -22,11 +21,6 @@ const ELEMENT = {
   wind: "#57dbbb", quantum: "#8981ff", imaginary: "#ffd575",
 };
 
-export function localDate(date) {
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
-}
-
 export function layout(count) {
   if (!Number.isInteger(count) || count < 1) throw new Error("没有可导出的角色");
   const cols = Math.min(3, count);
@@ -34,9 +28,7 @@ export function layout(count) {
   const top = cols === 1 ? 168 : 132;
   const width = MARGIN * 2 + cols * (CARD + GAP) - GAP;
   const height = top + rows * (HEIGHT + GAP) - GAP + 76;
-  if (height * SCALE > 32767 || width * height * SCALE ** 2 > 64 * 1024 ** 2) {
-    throw new Error("图片尺寸过大，请筛选后分批导出");
-  }
+  checkSize(width, height);
   return { width, height, top, cols, rows };
 }
 
@@ -46,80 +38,6 @@ export function setLabel(game, { sets, equip_count: pieces }) {
     const full = game === "genshin" && sets.length === 1;
     return `${full ? name : shortSetName(game, name)} ${activePieces(count)}${full ? "件套" : ""}`;
   }).join(" + ");
-}
-
-function line(ctx, color, x, y, endX, endY, thickness = 1) {
-  ctx.beginPath();
-  ctx.moveTo(x, y);
-  ctx.lineTo(endX, endY);
-  ctx.lineWidth = thickness;
-  ctx.strokeStyle = color;
-  ctx.stroke();
-}
-
-function label(ctx, text, x, y, size, color, width, weight = 400, align = "left", font = SANS) {
-  ctx.font = `${weight} ${size}px ${font}`;
-  ctx.textAlign = align;
-  ctx.textBaseline = "middle";
-  ctx.fillStyle = color;
-  // 为长武器名与旧快照中的完整套装名保留右侧空间。
-  if (ctx.measureText(text).width > width * 1.25) {
-    const chars = Array.from(text);
-    while (chars.length && ctx.measureText(chars.join("") + "…").width > width * 1.25) chars.pop();
-    text = chars.join("") + "…";
-  }
-  ctx.fillText(text, x, y, width);
-}
-
-// 正值为圆角，负值为 45° 切角。路径同时供头像裁剪使用。
-function shape(ctx, x, y, w, h, corner, fill, edge, thickness = 1) {
-  ctx.beginPath();
-  if (corner >= 0) {
-    ctx.roundRect(x, y, w, h, corner);
-  } else {
-    const d = -corner;
-    ctx.moveTo(x + d, y);
-    ctx.lineTo(x + w - d, y);
-    ctx.lineTo(x + w, y + d);
-    ctx.lineTo(x + w, y + h - d);
-    ctx.lineTo(x + w - d, y + h);
-    ctx.lineTo(x + d, y + h);
-    ctx.lineTo(x, y + h - d);
-    ctx.lineTo(x, y + d);
-    ctx.closePath();
-  }
-  if (fill) {
-    ctx.fillStyle = fill;
-    ctx.fill();
-  }
-  if (edge) {
-    ctx.lineWidth = thickness;
-    ctx.strokeStyle = edge;
-    ctx.stroke();
-  }
-}
-
-function diamond(ctx, x, y, r, fill, edge) {
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.rotate(Math.PI / 4);
-  const half = r / Math.SQRT2;
-  shape(ctx, -half, -half, 2 * half, 2 * half, 0, fill, edge);
-  ctx.restore();
-}
-
-function sparkle(ctx, x, y, r, color) {
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.beginPath();
-  ctx.moveTo(0, -r);
-  for (let i = 0; i < 4; i++) {
-    ctx.quadraticCurveTo(r * 0.13, -r * 0.13, r, 0);
-    ctx.rotate(Math.PI / 2);
-  }
-  ctx.fillStyle = color;
-  ctx.fill();
-  ctx.restore();
 }
 
 function gildedFrame(ctx, { width: w, height: h, top, cols }, count, date) {
@@ -277,27 +195,10 @@ function card(ctx, game, character, image) {
   label(ctx, setLabel(game, character), 236, 199.5, 13, theme.accent, 194, 500, "center");
 }
 
-async function readPortrait(game, id, getAvatar) {
-  try {
-    const bytes = await getAvatar(game, id);
-    if (bytes.byteLength) return await createImageBitmap(new Blob([bytes], { type: "image/png" }));
-  } catch {
-    // 缓存缺失或损坏只影响这一张头像。
-  }
-  return null;
-}
-
 export async function renderBoxImage(game, characters, date, getAvatar) {
   const grid = layout(characters.length);
   const { width, height, top, rows, cols } = grid;
-  const canvas = document.createElement("canvas");
-  canvas.width = width * SCALE;
-  canvas.height = height * SCALE;
-  try {
-    const ctx = canvas.getContext("2d", { alpha: false });
-    if (!ctx) throw new Error("无法创建导出画布");
-    ctx.scale(SCALE, SCALE);
-    ctx.imageSmoothingQuality = "high";
+  return renderPng(grid, async (ctx) => {
     const blue = game === "starrail";
     ctx.fillStyle = blue ? BLUE.background : GOLD.background;
     ctx.fillRect(0, 0, width, height);
@@ -307,7 +208,7 @@ export async function renderBoxImage(game, characters, date, getAvatar) {
     // 每行并发读取三张，及时释放解码后的头像，不随角色数累积。
     for (let row = 0; row < rows; row++) {
       const group = characters.slice(row * cols, (row + 1) * cols);
-      const images = await Promise.all(group.map(({ id }) => readPortrait(game, id, getAvatar)));
+      const images = await Promise.all(group.map(({ id }) => readBitmap(game, id, getAvatar)));
       try {
         group.forEach((character, col) => {
           ctx.save();
@@ -319,11 +220,5 @@ export async function renderBoxImage(game, characters, date, getAvatar) {
         images.forEach((image) => image?.close());
       }
     }
-    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
-    if (!blob) throw new Error("无法生成 PNG，请减少导出角色数量后重试");
-    if (blob.size > 32 * 1024 ** 2) throw new Error("图片超过 32 MiB，请筛选后分批导出");
-    return new Uint8Array(await blob.arrayBuffer());
-  } finally {
-    canvas.width = canvas.height = 0;
-  }
+  });
 }

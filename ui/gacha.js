@@ -6,7 +6,9 @@
 import { avatar, itemIcon } from "./components.js";
 import { formatTime, h, icon, notice } from "./dom.js";
 import { GAMES, luckLevel } from "./games.js";
-import { getGachaSummary, syncGacha } from "./ipc.js";
+import { gachaFilename, renderGachaImage } from "./gacha-export.js";
+import { localDate } from "./image-export.js";
+import { copyBoxImage, getAvatar, getGachaSummary, getItemIcon, saveBoxImage, syncGacha } from "./ipc.js";
 import { toast } from "./toast.js";
 
 /** 与游戏缓存有关的错误。未登录时，扫码登录是另一条可行的途径。 */
@@ -47,6 +49,11 @@ export function createGacha(game, session) {
     },
     "补全历史",
   );
+  let exporting = false;
+  const copy = h("button", { class: "button", disabled: true, onclick: () => exportImage(true) },
+    icon("copy"), "复制图片");
+  const save = h("button", { class: "button", disabled: true, onclick: () => exportImage(false) },
+    icon("download"), "导出图片");
   const toolbar = h(
     "div",
     { class: "toolbar gacha-toolbar" },
@@ -55,10 +62,46 @@ export function createGacha(game, session) {
       "div",
       { class: "actions" },
       h("div", {}, syncedAt, backfillButton),
+      h("div", { class: "box-export-actions" }, copy, save),
       h("div", {}, syncButton, cacheButton),
     ),
   );
   const pane = h("div", { class: "scroll gacha" });
+
+  function selectedPool() {
+    return overview?.pools.find((pool) => pool.pool_key === poolKey) ?? overview?.pools[0];
+  }
+
+  function updateExportButtons() {
+    copy.disabled = save.disabled = exporting || !selectedPool()?.total_pulls;
+  }
+
+  async function exportImage(toClipboard) {
+    // 固定点击时的卡池，切换标签或刷新不会改变正在绘制的内容和文件名。
+    const pool = selectedPool();
+    if (exporting || !pool?.total_pulls) return;
+    exporting = true;
+    updateExportButtons();
+    const button = toClipboard ? copy : save;
+    button.dataset.busy = true;
+    try {
+      const date = localDate(new Date());
+      const png = await renderGachaImage(game, pool, date, getAvatar, getItemIcon);
+      if (toClipboard) {
+        await copyBoxImage(png);
+        toast("抽卡历史图片已复制到剪贴板");
+      } else {
+        const saved = await saveBoxImage(game, gachaFilename(game, pool.pool_key, date), png);
+        if (saved !== null) toast("已保存 " + saved);
+      }
+    } catch (err) {
+      toast(err.message || "抽卡历史图片导出失败", { error: true });
+    } finally {
+      exporting = false;
+      button.dataset.busy = false;
+      updateExportButtons();
+    }
+  }
 
   // —— 同步 ——
 
@@ -107,6 +150,7 @@ export function createGacha(game, session) {
       overview = await getGachaSummary(game);
     } catch (err) {
       overview = null;
+      updateExportButtons();
       toolbar.hidden = true;
       pane.replaceChildren(notice("读取抽卡记录失败", err.message));
       return;
@@ -123,12 +167,13 @@ export function createGacha(game, session) {
     // 未登录时，抽卡记录与角色列表可能属于不同的账号。
     syncedAt.title = uid ? `UID ${uid}` : "";
     renderSyncButtons();
+    updateExportButtons();
     tabs.hidden = backfillButton.hidden = !hasRecords;
     if (!hasRecords) {
       pane.replaceChildren(emptyNotice(millis !== null));
       return;
     }
-    const pool = pools.find((pool) => pool.pool_key === poolKey) ?? pools[0];
+    const pool = selectedPool();
     tabs.replaceChildren(...pools.map((it) => tab(it, it === pool)));
     pane.replaceChildren(stats(pool), pullList(game, pool));
   }

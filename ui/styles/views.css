@@ -646,7 +646,7 @@
     width: 108px;
   }
 
-  .button[data-busy="true"] .icon {
+  .sync[data-busy="true"] .icon {
     animation: spin 900ms linear infinite;
   }
 }
