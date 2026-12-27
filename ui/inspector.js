@@ -1,12 +1,15 @@
 // 角色详情面板。切换角色时保留滚动位置，便于逐个对比同一部分。
 
+import { characterFilename, renderCharacterImage } from "./character-export.js";
 import { avatar, elementBadge, equipCard, gem, rankPill, setBadge } from "./components.js";
 import { h, icon, notice } from "./dom.js";
 import {
   GAMES, activePieces, critScore, isZero, loadEffectiveStats, panelStats,
   saveEffectiveStats, totalEffectiveCount,
 } from "./games.js";
-import { getCharacterDetail } from "./ipc.js";
+import { localDate } from "./image-export.js";
+import { copyBoxImage, getAvatar, getCharacterDetail, getItemIcon, saveBoxImage } from "./ipc.js";
+import { toast } from "./toast.js";
 
 /** `onStep(±1)` 切换到相邻的角色，`onClose` 在面板关闭后调用。 */
 export function createInspector(game, { onStep, onClose }) {
@@ -15,10 +18,48 @@ export function createInspector(game, { onStep, onClose }) {
   /** 本次快照中已读取过的角色详情。 */
   const details = new Map();
   let openId = null;
+  let current = null;
+  let exporting = false;
+  const copy = h("button", { class: "button", onclick: () => exportPanel(true) }, icon("copy"), "复制面板图");
+  const save = h("button", { class: "button", onclick: () => exportPanel(false) }, icon("download"), "导出面板图");
+  const actions = h("div", { class: "panel-export-actions" }, copy, save);
+
+  function updateButtons() {
+    copy.disabled = save.disabled = exporting || !current;
+  }
+
+  async function exportPanel(toClipboard) {
+    if (!current || exporting) return;
+    const { character, selected } = current;
+    exporting = true;
+    updateButtons();
+    const button = toClipboard ? copy : save;
+    button.dataset.busy = true;
+    try {
+      const date = localDate(new Date());
+      const png = await renderCharacterImage(game, character, selected, date, getAvatar, getItemIcon);
+      if (toClipboard) {
+        await copyBoxImage(png);
+        toast(`${character.name}的面板图已复制到剪贴板`);
+      } else {
+        const name = characterFilename(game, character.id, date);
+        const saved = await saveBoxImage(game, name, png);
+        toast(saved === null ? "已取消导出面板图" : "已保存 " + saved);
+      }
+    } catch (err) {
+      toast(err.message || "面板图导出失败", { error: true });
+    } finally {
+      exporting = false;
+      button.dataset.busy = false;
+      updateButtons();
+    }
+  }
 
   async function open(character) {
     const { id } = character;
     openId = id;
+    current = null;
+    updateButtons();
     if (!details.has(id)) {
       try {
         details.set(id, await getCharacterDetail(game, id));
@@ -30,12 +71,18 @@ export function createInspector(game, { onStep, onClose }) {
     // 等待期间可能又切换了角色，或关闭了面板。
     if (openId !== id) return;
     const { detail: build, weapon_info } = details.get(id);
+    // 标签切换时替换数组，导出中的任务继续使用点击时的角色和词条选择。
+    current = {
+      character: { ...character, detail: build, weapon_info },
+      selected: loadEffectiveStats(game, id),
+    };
+    updateButtons();
     show(
       header(character),
       weaponRow(game, weapon_info),
       talentRow(game, build),
       panelGrid(game, build.panel),
-      equipSection(game, build, character),
+      equipSection(game, current),
     );
   }
 
@@ -47,6 +94,8 @@ export function createInspector(game, { onStep, onClose }) {
   function close() {
     if (openId === null) return;
     openId = null;
+    current = null;
+    updateButtons();
     element.hidden = true;
     onClose();
   }
@@ -74,6 +123,7 @@ export function createInspector(game, { onStep, onClose }) {
         action("next", "下一个角色（方向键）", () => onStep(1)),
         action("close", "关闭（Esc）", close),
       ),
+      actions,
     );
   }
 
@@ -138,27 +188,28 @@ function panelGrid(game, panel) {
   );
 }
 
-function equipSection(game, build, { id, sets }) {
+function equipSection(game, view) {
+  const { detail: build, id, sets } = view.character;
   const { effectiveOptions, defaultEffective, equip, weapon } = GAMES[game];
-  let selected = loadEffectiveStats(game, id);
   const total = h("output", { "aria-label": "总有效词条数" });
   const grid = h("div", { class: "rings" });
   const warning = h("small", { class: "muted", hidden: true }, "本地存储不可用，本次选择仅在当前详情生效。");
   const chips = effectiveOptions.map(([type, label]) =>
     h("button", {
       class: "chip",
-      onclick: () => change(selected.includes(type)
-        ? selected.filter((item) => item !== type) : [...selected, type]),
+      onclick: () => change(view.selected.includes(type)
+        ? view.selected.filter((item) => item !== type) : [...view.selected, type]),
     }, label),
   );
 
   function change(next) {
-    selected = next;
-    warning.hidden = saveEffectiveStats(game, id, selected);
+    view.selected = next;
+    warning.hidden = saveEffectiveStats(game, id, next);
     render();
   }
 
   function render() {
+    const { selected } = view;
     total.value = String(totalEffectiveCount(game, build, selected));
     chips.forEach((chip, index) => {
       chip.ariaPressed = String(selected.includes(effectiveOptions[index][0]));

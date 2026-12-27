@@ -1,6 +1,6 @@
 // 只接收角色概要、日期与本地头像读取函数，不读取账号、UID 或页面内容。
 import { GAMES, activePieces, shortSetName } from "./games.js";
-import { SERIF, checkSize, diamond, label, line, readBitmap, renderPng, shape, sparkle } from "./image-export.js";
+import { RAIL_ELEMENT, SERIF, checkSize, diamond, label, line, readBitmap, renderPng, shape, sparkle } from "./image-export.js";
 export { localDate } from "./image-export.js";
 
 const CARD = 360;
@@ -15,10 +15,6 @@ const GOLD = {
 const BLUE = {
   background: "#0b0f1a", card: "#12192b", edge: "#3c5777", rule: "#2b4059",
   accent: "#95dfff", light: "#ebf5ff", muted: "#a4b5ce", tag: "#1d354f",
-};
-const ELEMENT = {
-  physical: "#b5c6de", fire: "#ff7063", ice: "#68dcfa", lightning: "#cc88ff",
-  wind: "#57dbbb", quantum: "#8981ff", imaginary: "#ffd575",
 };
 
 export function layout(count) {
@@ -157,7 +153,7 @@ function card(ctx, game, character, image) {
   const terms = GAMES[game];
   shape(ctx, 0, 0, CARD, HEIGHT, blue ? -14 : 13, theme.card, theme.edge);
   if (blue) {
-    const color = ELEMENT[character.element] || theme.accent;
+    const color = RAIL_ELEMENT[character.element] || theme.accent;
     line(ctx, color, 2, 16, 2, HEIGHT - 16, 4);
     line(ctx, "#7eaad4", CARD - 51, 1, CARD - 14, 1, 2);
     line(ctx, "#7eaad4", CARD - 14, 1, CARD - 1, 14, 2);

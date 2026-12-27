@@ -71,7 +71,7 @@
   }
 }
 
-.box-export-actions {
+.box-export-actions, .panel-export-actions {
   display: flex;
   gap: 6px;
 
@@ -321,8 +321,23 @@
       display: flex;
       grid-row: 1;
       grid-column: 3;
+      justify-self: end;
       gap: 2px;
       margin-right: -4px;
+    }
+
+    .panel-export-actions {
+      grid-area: 2 / 3;
+      align-self: start;
+
+      .button {
+        height: 25px;
+        padding-inline: 6px;
+        gap: 4px;
+        font-size: 12px;
+      }
+
+      .icon { width: 13px; height: 13px; }
     }
   }
 

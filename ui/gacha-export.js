@@ -1,6 +1,9 @@
 // 只接收当前卡池的统计和本地读取函数。坐标按 864px 逻辑宽度设计，输出放大两倍。
 import { luckLevel } from "./games.js";
-import { SERIF, checkSize, diamond, label, line, readBitmap, renderPng, shape, sparkle } from "./image-export.js";
+import {
+  SERIF, checkSize, circle, diamond, glow, gradient, label, line, paint, polygon,
+  readBitmap, renderPng, scallop, shape, sky, sparkle,
+} from "./image-export.js";
 
 const WIDTH = 864;
 const GOLD = "#e4ca99";
@@ -21,84 +24,6 @@ export function layout(game, count) {
 export function gachaFilename(game, poolKey, date) {
   const key = /^\d{1,3}$/.test(poolKey) ? poolKey : "pool";
   return `hoyo-gacha-${game}-${key}-${date.replaceAll("-", "")}.png`;
-}
-
-function gradient(ctx, x, y, dx, dy, ...colors) {
-  const g = ctx.createLinearGradient(x, y, x + dx, y + dy);
-  colors.forEach((color, i) => g.addColorStop(i / (colors.length - 1), color));
-  return g;
-}
-
-function glow(ctx, x, y, r, color) {
-  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
-  g.addColorStop(0, color);
-  g.addColorStop(1, color.slice(0, 7) + "00");
-  ctx.fillStyle = g;
-  ctx.fillRect(x - r, y - r, r * 2, r * 2);
-}
-
-function paint(ctx, fill, edge, width = 1) {
-  if (fill) {
-    ctx.fillStyle = fill;
-    ctx.fill();
-  }
-  if (edge) {
-    ctx.strokeStyle = edge;
-    ctx.lineWidth = width;
-    ctx.stroke();
-  }
-}
-
-function polygon(ctx, points, fill, edge, width) {
-  ctx.beginPath();
-  ctx.moveTo(points[0], points[1]);
-  for (let i = 2; i < points.length; i += 2) ctx.lineTo(points[i], points[i + 1]);
-  ctx.closePath();
-  paint(ctx, fill, edge, width);
-}
-
-function circle(ctx, x, y, r, fill, edge, width) {
-  ctx.beginPath();
-  ctx.arc(x, y, r, 0, TAU);
-  paint(ctx, fill, edge, width);
-}
-
-// 锁定星点分布，重复导出时背景不跳动。
-function sky(ctx, height, rail) {
-  ctx.fillStyle = rail
-    ? gradient(ctx, 0, 0, WIDTH, 0, "#0c1019", "#131721", "#0d111b")
-    : gradient(ctx, 0, 0, 0, height, "#101727", "#151c31", "#202c45");
-  ctx.fillRect(0, 0, WIDTH, height);
-  if (!rail) {
-    glow(ctx, 630, 207, 330, "#43599b48");
-    glow(ctx, 311, 302, 224, "#6871a622");
-  }
-  let seed = 301;
-  const random = () => {
-    seed = (seed * 16807) % 2147483647;
-    return seed / 2147483647;
-  };
-  for (let i = 0; i < height * 0.85; i++) {
-    const x = random() * WIDTH;
-    const y = random() * height;
-    const bright = !rail && y < 206;
-    ctx.globalAlpha = (bright ? 0.85 : 0.23) * random();
-    circle(ctx, x, y, 0.25 + random() ** 4 * 1.1, "#cadfff");
-    if (bright && i % 11 === 0) sparkle(ctx, x, y, 2.7, WHITE);
-  }
-  ctx.globalAlpha = 1;
-}
-
-// 四角的圆心位于矩形顶点，弧线向内凹。
-function scallop(ctx, x, y, w, h, r, fill, edge, width) {
-  ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arc(x + w, y, r, Math.PI, TAU / 4, true);
-  ctx.arc(x + w, y + h, r, -TAU / 4, -Math.PI, true);
-  ctx.arc(x, y + h, r, 0, -TAU / 4, true);
-  ctx.arc(x, y, r, TAU / 4, 0, true);
-  ctx.closePath();
-  paint(ctx, fill, edge, width);
 }
 
 function gem(ctx, x, y, r, prism = false) {
@@ -447,7 +372,7 @@ export async function renderGachaImage(game, pool, date, getAvatar, getItemIcon)
   const grid = layout(game, pool.five_stars.length);
   const rail = game === "starrail";
   return renderPng(grid, async (ctx) => {
-    sky(ctx, grid.height, rail);
+    sky(ctx, WIDTH, grid.height, rail);
     const frame = rail ? warpFrame : wishFrame;
     frame(ctx, grid.height, pool.name, date);
     metrics(ctx, rail, pool);

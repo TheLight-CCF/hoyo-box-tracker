@@ -1,7 +1,12 @@
-// 角色池与抽卡历史共用的离线 PNG 绘制工具。尺寸与编码限制对应 box_image.rs。
+// 角色池、角色面板与抽卡历史共用的离线 PNG 绘制工具。尺寸与编码限制对应 box_image.rs。
 const SCALE = 2;
+const TAU = Math.PI * 2;
 const SANS = '"Segoe UI", "Microsoft YaHei UI", sans-serif';
 export const SERIF = 'Georgia, "STZhongsong", "SimSun", serif';
+export const RAIL_ELEMENT = {
+  physical: "#b5c6de", fire: "#ff7063", ice: "#68dcfa", lightning: "#cc88ff",
+  wind: "#57dbbb", quantum: "#8981ff", imaginary: "#ffd575",
+};
 
 export function localDate(date) {
   const pad = (n) => String(n).padStart(2, "0");
@@ -63,6 +68,84 @@ export function shape(ctx, x, y, w, h, corner, fill, edge, thickness = 1) {
     ctx.strokeStyle = edge;
     ctx.stroke();
   }
+}
+
+export function gradient(ctx, x, y, dx, dy, ...colors) {
+  const g = ctx.createLinearGradient(x, y, x + dx, y + dy);
+  colors.forEach((color, i) => g.addColorStop(i / (colors.length - 1), color));
+  return g;
+}
+
+export function glow(ctx, x, y, r, color) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, color);
+  g.addColorStop(1, color.slice(0, 7) + "00");
+  ctx.fillStyle = g;
+  ctx.fillRect(x - r, y - r, r * 2, r * 2);
+}
+
+export function paint(ctx, fill, edge, width = 1) {
+  if (fill) {
+    ctx.fillStyle = fill;
+    ctx.fill();
+  }
+  if (edge) {
+    ctx.strokeStyle = edge;
+    ctx.lineWidth = width;
+    ctx.stroke();
+  }
+}
+
+export function polygon(ctx, points, fill, edge, width) {
+  ctx.beginPath();
+  ctx.moveTo(points[0], points[1]);
+  for (let i = 2; i < points.length; i += 2) ctx.lineTo(points[i], points[i + 1]);
+  ctx.closePath();
+  paint(ctx, fill, edge, width);
+}
+
+export function circle(ctx, x, y, r, fill, edge, width) {
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, TAU);
+  paint(ctx, fill, edge, width);
+}
+
+// 锁定星点分布，重复导出时背景不跳动。
+export function sky(ctx, width, height, rail) {
+  ctx.fillStyle = rail
+    ? gradient(ctx, 0, 0, width, 0, "#0c1019", "#131721", "#0d111b")
+    : gradient(ctx, 0, 0, 0, height, "#101727", "#151c31", "#202c45");
+  ctx.fillRect(0, 0, width, height);
+  if (!rail) {
+    glow(ctx, 630, 207, 330, "#43599b48");
+    glow(ctx, 311, 302, 224, "#6871a622");
+  }
+  let seed = 301;
+  const random = () => {
+    seed = (seed * 16807) % 2147483647;
+    return seed / 2147483647;
+  };
+  for (let i = 0; i < height * 0.85; i++) {
+    const x = random() * width;
+    const y = random() * height;
+    const bright = !rail && y < 206;
+    ctx.globalAlpha = (bright ? 0.85 : 0.23) * random();
+    circle(ctx, x, y, 0.25 + random() ** 4 * 1.1, "#cadfff");
+    if (bright && i % 11 === 0) sparkle(ctx, x, y, 2.7, "#fafbff");
+  }
+  ctx.globalAlpha = 1;
+}
+
+// 四角的圆心位于矩形顶点，弧线向内凹。
+export function scallop(ctx, x, y, w, h, r, fill, edge, width) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arc(x + w, y, r, Math.PI, TAU / 4, true);
+  ctx.arc(x + w, y + h, r, -TAU / 4, -Math.PI, true);
+  ctx.arc(x, y + h, r, 0, -TAU / 4, true);
+  ctx.arc(x, y, r, TAU / 4, 0, true);
+  ctx.closePath();
+  paint(ctx, fill, edge, width);
 }
 
 export function diamond(ctx, x, y, r, fill, edge) {
