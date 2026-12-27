@@ -43,7 +43,7 @@ impl TestApp {
         fs::create_dir_all(root.join("data")).unwrap();
         // 指向不存在的目录：读取游戏缓存必定失败，不会接触本机真实的游戏，也就不会联网。
         let state = AppState::isolated(&root).unwrap();
-        let app = register(mock_builder(), state)
+        let app = register(mock_builder().manage(state))
             .build(mock_context(noop_assets()))
             .unwrap();
         let window = WebviewWindowBuilder::new(&app, "main", Default::default())
@@ -449,6 +449,78 @@ fn logout_deletes_credentials_but_keeps_local_data() {
     let view = app.ok("get_box", json!({ "game": "genshin" }));
     assert_eq!(view["uid"], UID);
     assert_eq!(view["characters"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn event_queries_only_expose_local_account_panels_and_filter_before_paging() {
+    let app = TestApp::new().log_in();
+    let args = json!({"game":"genshin", "char_id":FURINA, "fetched_at":20, "uid":"other"});
+    let query = |args| app.ok("get_event_diff", args);
+    for rank in 1..=2 {
+        app.state()
+            .with_db(|db| db.record(snapshot("other", i64::from(rank) * 10, rank)))
+            .unwrap();
+    }
+    assert_eq!(query(args.clone()), Value::Null);
+    assert_eq!(
+        app.ok("get_event_characters", json!({"game":"genshin"})),
+        json!([])
+    );
+    let mut updated = snapshot(UID, 20, 2);
+    let BuildDetail::Genshin(build) = &mut updated.characters.get_mut(&FURINA).unwrap().detail
+    else {
+        unreachable!()
+    };
+    build.panel[0].value = "39210".into();
+    build.artifacts[0].sub_stats[0].property_type = 20;
+    let mut latest = updated.clone();
+    latest.fetched_at = 30;
+    let mut other = latest.characters[&FURINA].clone();
+    other.id = 12;
+    other.name = "旅行者".into();
+    latest.characters.insert(other.id, other);
+    for data in [snapshot(UID, 10, 1), updated, latest] {
+        app.state().with_db(|db| db.record(data)).unwrap();
+    }
+    let panel = |value, score| {
+        json!({
+            "panel":[{"property_type":0,"name":"生命值上限","value":value}],
+            "equip_crit_score":score
+        })
+    };
+    assert_eq!(
+        query(args),
+        json!({
+            "before":panel("38012", 0.0), "after":panel("39210", 7.8)
+        })
+    );
+    for (game, id, time) in [
+        ("genshin", FURINA, 10),
+        ("genshin", 12, 30),
+        ("starrail", FURINA, 20),
+    ] {
+        assert_eq!(
+            query(json!({"game":game,"char_id":id,"fetched_at":time})),
+            Value::Null
+        );
+    }
+    assert_eq!(
+        app.error_code(
+            "get_event_diff",
+            json!({"game":"bad","char_id":1,"fetched_at":20})
+        ),
+        "INVALID_GAME"
+    );
+    assert_eq!(
+        app.ok("get_event_characters", json!({"game":"genshin"})),
+        json!([{"id":12,"name":"旅行者"},{"id":FURINA,"name":"芙宁娜"}])
+    );
+    let events = app.ok(
+        "get_events",
+        json!({"game":"genshin","limit":1,"char_id":FURINA}),
+    );
+    assert_eq!(events[0]["character_id"], FURINA);
+    assert_eq!(events[0]["fetched_at"], 20);
 }
 
 #[test]

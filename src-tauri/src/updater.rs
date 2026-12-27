@@ -26,6 +26,7 @@ mod tests;
 pub const DEFAULT_UPDATE_MIRROR: &str = "https://update.123847.xyz";
 const REPO: &str = "TheLight-CCF/hoyo-box-tracker";
 const EXE: &str = "hoyo-box-tracker.exe";
+const HANDOFF: &str = "--updated-handoff";
 const SUMS: &str = "SHA256SUMS.txt";
 const SMALL_LIMIT: u64 = 1024 * 1024;
 const PACKAGE_LIMIT: u64 = 128 * SMALL_LIMIT;
@@ -378,8 +379,42 @@ fn extract(package: NamedTempFile, dir: &Path) -> CommandResult<tempfile::TempPa
     Ok(staged.into_temp_path())
 }
 
-fn launch(path: &Path) -> io::Result<()> {
-    Command::new(path).spawn().map(|_| ())
+fn portable_command(path: &Path) -> Command {
+    let mut command = Command::new(path);
+    command.arg(HANDOFF);
+    command
+}
+
+/// 旧进程先启动新版，再请求退出。Windows 在旧进程退出前通常不允许删除其映像。
+/// 只对便携版的内部重启等待，普通双击不受残留备份影响，也不允许参数绕开单实例检查。
+pub fn wait_for_handoff(mode: RunMode) -> io::Result<()> {
+    if is_handoff(mode, env::args_os().skip(1)) {
+        let old = env::current_exe()?.with_added_extension("old");
+        wait_for_release(|| remove_old(&old), std::thread::sleep);
+    }
+    Ok(())
+}
+
+fn is_handoff(mode: RunMode, args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    matches!(mode, RunMode::Portable) && args.eq([HANDOFF])
+}
+
+fn remove_old(old: &Path) -> bool {
+    match fs::remove_file(old) {
+        Ok(()) => true,
+        Err(err) => err.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+fn wait_for_release(mut released: impl FnMut() -> bool, sleep: impl Fn(Duration)) {
+    for _ in 0..100 {
+        if released() {
+            // 文件句柄与单实例互斥量的释放顺序不固定。
+            sleep(Duration::from_millis(100));
+            return;
+        }
+        sleep(Duration::from_millis(50));
+    }
 }
 
 fn replace_portable(
@@ -416,7 +451,7 @@ pub fn cleanup_old(mode: RunMode) {
         if old.is_file() {
             std::thread::spawn(move || {
                 for _ in 0..10 {
-                    if fs::remove_file(&old).is_ok() || !old.exists() {
+                    if remove_old(&old) {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(300));
@@ -431,7 +466,9 @@ fn install(package: NamedTempFile, mode: RunMode) -> CommandResult<()> {
         RunMode::Development => Err(Update(DEV)),
         RunMode::Installed => {
             let mut installer = package.into_temp_path();
-            launch(&installer).map_err(|_| Update("无法启动安装程序，请检查系统权限"))?;
+            Command::new(&installer)
+                .spawn()
+                .map_err(|_| Update("无法启动安装程序，请检查系统权限"))?;
             // 安装程序运行时仍需读取自身，交给系统临时目录管理。
             installer.disable_cleanup(true);
             Ok(())
@@ -440,7 +477,9 @@ fn install(package: NamedTempFile, mode: RunMode) -> CommandResult<()> {
             let current = env::current_exe()?;
             let dir = current.parent().ok_or(Update("无法确定便携版目录"))?;
             let staged = extract(package, dir)?;
-            replace_portable(&current, staged, launch)
+            replace_portable(&current, staged, |path| {
+                portable_command(path).spawn().map(|_| ())
+            })
         }
     }
 }

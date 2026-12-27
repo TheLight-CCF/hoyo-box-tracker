@@ -14,15 +14,12 @@ use tauri::{Builder, Runtime};
 
 use crate::{
     error::{CommandError, CommandResult},
-    settings,
-    state::AppState,
-    updater,
+    settings, updater,
 };
 
-/// 登记全局状态与全部命令。
-pub fn register<R: Runtime>(builder: Builder<R>, state: AppState) -> Builder<R> {
+/// 登记更新器与全部命令。账号状态等单实例插件初始化完成后再创建。
+pub fn register<R: Runtime>(builder: Builder<R>) -> Builder<R> {
     builder
-        .manage(state)
         .manage(updater::Updater::default())
         .invoke_handler(tauri::generate_handler![
             auth::start_qr_login,
@@ -49,6 +46,8 @@ pub fn register<R: Runtime>(builder: Builder<R>, state: AppState) -> Builder<R> 
             query::get_avatar,
             query::get_item_icon,
             query::get_events,
+            query::get_event_characters,
+            query::get_event_diff,
             query::export_ai_context,
             query::save_ai_context,
             query::get_status,

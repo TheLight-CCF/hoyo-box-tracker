@@ -16,11 +16,11 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::{
-    engine::{carry_over, diff},
+    engine::{carry_over, diff, equip_crit_score},
     fetcher::serialize_error,
     models::{
-        AccountSnapshot, DiffEvent, GachaData, GachaFiveStarEntry, GachaPoolPity, GachaRecord,
-        Game, LatestGachaIds,
+        AccountSnapshot, BuildDetail, DiffEvent, GachaData, GachaFiveStarEntry, GachaPoolPity,
+        GachaRecord, Game, LatestGachaIds, Stat,
     },
 };
 
@@ -148,6 +148,35 @@ pub struct EventRecord {
     pub event: DiffEvent,
 }
 
+/// 只公开角色的数值，不返回账号、角色档案或装备明细。
+#[derive(Debug, Serialize)]
+pub struct EventPanel {
+    pub panel: Vec<Stat>,
+    pub equip_crit_score: f64,
+}
+
+impl EventPanel {
+    fn parse(json: &str) -> Result<Self, DbError> {
+        let detail: BuildDetail = serde_json::from_str(json)?;
+        Ok(Self {
+            panel: detail.panel().to_vec(),
+            equip_crit_score: equip_crit_score(&detail),
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct EventDiff {
+    pub before: EventPanel,
+    pub after: EventPanel,
+}
+
+#[derive(Debug, Serialize)]
+pub struct EventCharacter {
+    pub id: u32,
+    pub name: String,
+}
+
 /// 数据库的概况。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DbStats {
@@ -251,6 +280,52 @@ impl Database {
         Ok(stats)
     }
 
+    /// 事件时间用表中的 fetched_at，不能用无变化同步时会被刷新的 JSON 时间。
+    /// 先定位两条相邻记录，再取角色，角色缺失时不跨过该次同步继续向前查。
+    pub fn event_diff(
+        &self,
+        game: Game,
+        uid: &str,
+        char_id: u32,
+        fetched_at: i64,
+    ) -> Result<Option<EventDiff>, DbError> {
+        let path = format!(r#"$.characters."{char_id}".detail"#);
+        let (before, after): (Option<String>, Option<String>) = self.conn.query_row(
+            "SELECT
+               (SELECT json_extract(data, ?4) FROM snapshots WHERE id = (
+                   SELECT id FROM snapshots WHERE game = ?1 AND uid = ?2 AND fetched_at < ?3
+                   ORDER BY fetched_at DESC, id DESC LIMIT 1)),
+               (SELECT json_extract(data, ?4) FROM snapshots
+                WHERE game = ?1 AND uid = ?2 AND fetched_at = ?3 ORDER BY id DESC LIMIT 1)",
+            params![game.as_str(), uid, fetched_at, path],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let (Some(before), Some(after)) = (before, after) else {
+            return Ok(None);
+        };
+        Ok(Some(EventDiff {
+            before: EventPanel::parse(&before)?,
+            after: EventPanel::parse(&after)?,
+        }))
+    }
+
+    /// 从全部历史取每个角色最近一次变更时的名字，与时间线分页无关。
+    pub fn event_characters(&self, game: Game, uid: &str) -> Result<Vec<EventCharacter>, DbError> {
+        let mut statement = self.conn.prepare(
+            "SELECT character_id, character_name FROM diff_events WHERE id IN (
+                SELECT MAX(e.id) FROM diff_events e JOIN snapshots s ON s.id = e.snapshot_id
+                WHERE s.game = ?1 AND s.uid = ?2 GROUP BY e.character_id
+             ) ORDER BY id DESC",
+        )?;
+        let rows = statement.query_map(params![game.as_str(), uid], |row| {
+            Ok(EventCharacter {
+                id: row.get(0)?,
+                name: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// 该账号最近的变更事件，由新到旧，最多 `limit` 条。
     pub fn recent_events(
         &self,
@@ -258,28 +333,39 @@ impl Database {
         uid: &str,
         limit: u32,
     ) -> Result<Vec<EventRecord>, DbError> {
+        self.filtered_events(game, uid, None, limit)
+    }
+
+    pub fn filtered_events(
+        &self,
+        game: Game,
+        uid: &str,
+        char_id: Option<u32>,
+        limit: u32,
+    ) -> Result<Vec<EventRecord>, DbError> {
         let mut statement = self.conn.prepare(
             "SELECT e.id, s.fetched_at, e.event_type, e.character_id, e.character_name,
                     e.summary, e.before_json, e.after_json
              FROM diff_events e JOIN snapshots s ON s.id = e.snapshot_id
-             WHERE s.game = ?1 AND s.uid = ?2
+             WHERE s.game = ?1 AND s.uid = ?2 AND (?4 IS NULL OR e.character_id = ?4)
              ORDER BY e.id DESC
              LIMIT ?3",
         )?;
-        let records = statement.query_and_then(params![game.as_str(), uid, limit], |row| {
-            Ok(EventRecord {
-                id: row.get(0)?,
-                fetched_at: row.get(1)?,
-                event: DiffEvent {
-                    event_type: serde_json::from_value(Value::String(row.get(2)?))?,
-                    character_id: row.get(3)?,
-                    character_name: row.get(4)?,
-                    summary: row.get(5)?,
-                    before: serde_json::from_str(&row.get::<_, String>(6)?)?,
-                    after: serde_json::from_str(&row.get::<_, String>(7)?)?,
-                },
-            })
-        })?;
+        let records =
+            statement.query_and_then(params![game.as_str(), uid, limit, char_id], |row| {
+                Ok(EventRecord {
+                    id: row.get(0)?,
+                    fetched_at: row.get(1)?,
+                    event: DiffEvent {
+                        event_type: serde_json::from_value(Value::String(row.get(2)?))?,
+                        character_id: row.get(3)?,
+                        character_name: row.get(4)?,
+                        summary: row.get(5)?,
+                        before: serde_json::from_str(&row.get::<_, String>(6)?)?,
+                        after: serde_json::from_str(&row.get::<_, String>(7)?)?,
+                    },
+                })
+            })?;
         records.collect()
     }
 
@@ -684,6 +770,87 @@ mod tests {
 
     fn starrail(entries: Vec<Value>, fetched_at: i64) -> AccountSnapshot {
         convert_starrail(&samples::starrail_raw(entries), UID, fetched_at).unwrap()
+    }
+
+    #[test]
+    fn event_diff_uses_the_exact_time_and_nearest_strictly_earlier_snapshot() {
+        const ID: u32 = 1310;
+        let build = |time, speed: &str, attack: &str, crit: &str| {
+            let mut entry = samples::starrail_entry();
+            entry["properties"] = json!([
+                {"property_type": 4, "final": speed}, {"property_type": 2, "final": attack}
+            ]);
+            entry["ornaments"][0]["properties"] = json!([
+                {"property_type": 52, "value": crit, "times": 1},
+                {"property_type": 53, "value": "90%", "times": 1, "is_preview": true}
+            ]);
+            starrail(vec![entry], time)
+        };
+        let mut db = memory();
+        let before = build(20, "120", "3000", "3.5%");
+        let after = build(30, "132", "2900", "6.2%");
+        // 刻意打乱插入顺序，插入同时间、其他账号和其他游戏的干扰项。
+        let tx = db.conn.transaction().unwrap();
+        for snapshot in [
+            build(30, "110", "2500", "1.0%"),
+            after.clone(),
+            before.clone(),
+            build(10, "90", "2000", "0%"),
+            AccountSnapshot {
+                uid: "other".into(),
+                ..build(29, "1", "1", "1%")
+            },
+            AccountSnapshot {
+                game: Game::Genshin,
+                ..build(28, "1", "1", "1%")
+            },
+        ] {
+            insert(&tx, &snapshot, &[]).unwrap();
+        }
+        tx.commit().unwrap();
+        let diff = |time| db.event_diff(Game::StarRail, UID, ID, time).unwrap();
+        assert!(diff(10).is_none());
+        assert!(diff(31).is_none());
+        let changes = diff(30).unwrap();
+        for (panel, snapshot, score) in [
+            (&changes.before, &before, 7.0),
+            (&changes.after, &after, 12.4),
+        ] {
+            assert_eq!(panel.panel, snapshot.characters[&ID].detail.panel());
+            assert_eq!(
+                panel.equip_crit_score,
+                crate::engine::roster(snapshot)[0].equip_crit_score
+            );
+            assert_eq!(panel.equip_crit_score, score);
+        }
+        let values = |side: &EventPanel| {
+            side.panel
+                .iter()
+                .map(|s| s.value.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(&changes.before), ["120", "3000"]);
+        assert_eq!(values(&changes.after), ["132", "2900"]);
+        assert_eq!(rows(&db), (6, 0));
+        let tx = db.conn.transaction().unwrap();
+        insert(
+            &tx,
+            &AccountSnapshot {
+                fetched_at: 25,
+                characters: Default::default(),
+                ..before
+            },
+            &[],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        for time in [25, 30] {
+            assert!(
+                db.event_diff(Game::StarRail, UID, ID, time)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     #[test]

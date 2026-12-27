@@ -73,7 +73,7 @@ pub(super) fn set_counts(detail: &BuildDetail) -> Vec<SetCount> {
 }
 
 /// 与前端的 `critScore` 一致，以百万分之一百分点累加，最后舍入到一位小数。
-fn equip_crit_score(detail: &BuildDetail) -> f64 {
+pub(crate) fn equip_crit_score(detail: &BuildDetail) -> f64 {
     const SCALE: f64 = 1_000_000.0;
     let points = |stat: &Stat| {
         let weight = match (detail, stat.property_type) {

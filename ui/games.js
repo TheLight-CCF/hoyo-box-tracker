@@ -145,16 +145,17 @@ export const GAMES = {
   },
 };
 
-function statValue(value) {
+/** 历史面板缺失或格式异常时不能把它当成数值 0 计算变化。 */
+export function parseStatValue(value) {
   const decimal = String(value ?? "").replace(/[,，]/g, "").trim().replace(/[%％]$/, "").trim();
-  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(decimal)) return 0;
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(decimal)) return null;
   const number = Number(decimal);
-  return Number.isFinite(number) ? number : 0;
+  return Number.isFinite(number) ? number : null;
 }
 
 /** 百分比按面板显示的百分点计算。 */
 export function panelValue(panel, type) {
-  return statValue(panel?.find((stat) => stat.property_type === type)?.value);
+  return parseStatValue(panel?.find((stat) => stat.property_type === type)?.value) ?? 0;
 }
 
 /** 与 Rust 的 equip_crit_score 一致。累加装备词条后，四舍五入到一位小数。 */
@@ -165,7 +166,7 @@ export function critScore(game, build) {
   const round = (value) => Math.sign(value) * Math.round(Math.abs(value));
   function points(stat) {
     const weight = equipCritWeights[stat?.property_type];
-    return weight ? round(statValue(stat.value) * scale) * weight : 0;
+    return weight ? round((parseStatValue(stat.value) ?? 0) * scale) * weight : 0;
   }
   let total = 0;
   for (const { field } of rings) {

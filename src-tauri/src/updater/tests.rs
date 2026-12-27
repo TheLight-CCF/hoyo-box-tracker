@@ -8,6 +8,39 @@ use std::{
 use tempfile::tempdir;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+#[test]
+fn only_portable_restarts_wait_before_single_instance_registration() {
+    let command = portable_command(Path::new(EXE));
+    assert_eq!(command.get_program(), EXE);
+    let args = || command.get_args().map(ToOwned::to_owned);
+    assert!(is_handoff(RunMode::Portable, args()));
+    assert!(!is_handoff(RunMode::Installed, args()));
+    assert!(!is_handoff(RunMode::Development, args()));
+    assert!(!is_handoff(RunMode::Portable, std::iter::empty()));
+    assert!(!is_handoff(
+        RunMode::Portable,
+        args().chain(["extra".into()])
+    ));
+
+    let dir = tempdir().unwrap();
+    let old = dir.path().join("test.exe.old");
+    fs::write(&old, b"old").unwrap();
+    let mut attempts = 0;
+    wait_for_release(
+        || {
+            attempts += 1;
+            attempts >= 3 && remove_old(&old)
+        },
+        |_| {},
+    );
+    assert_eq!(attempts, 3);
+    assert!(!old.exists());
+    assert!(remove_old(&old));
+    let elapsed = std::cell::Cell::new(Duration::ZERO);
+    wait_for_release(|| false, |time| elapsed.set(elapsed.get() + time));
+    assert_eq!(elapsed.get(), Duration::from_secs(5));
+}
+
 fn release(tag: &str) -> Release {
     Release {
         tag_name: tag.into(),
@@ -159,7 +192,7 @@ async fn busy_updater_rejects_both_commands_before_network_access() {
 
     let dir = tempdir().unwrap();
     let state = AppState::new(dir.path(), RunMode::Portable, None).unwrap();
-    let app = crate::commands::register(mock_builder(), state)
+    let app = crate::commands::register(mock_builder().manage(state))
         .build(mock_context(noop_assets()))
         .unwrap();
     let updater = app.state::<Updater>();

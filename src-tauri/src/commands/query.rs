@@ -4,7 +4,7 @@ use std::{fs, io, path::Path};
 
 use hoyo_box_core::{
     config::AuthStatus,
-    db::{DbStats, EventRecord},
+    db::{Database, DbError, DbStats, EventCharacter, EventDiff, EventRecord},
     engine::{CharacterSummary, ai_context, format_ai_context_lines, roster},
     models::{AccountSnapshot, Character, Game},
 };
@@ -96,18 +96,50 @@ pub fn get_item_icon(
     Ok(Response::new(image.unwrap_or_default()))
 }
 
-/// 历史变更事件，由新到旧，最多 `limit` 条。
+/// 时间线的三个查询共享与角色池相同的账号边界，前端不指定 UID。
+fn event_query<T: Default>(
+    state: &AppState,
+    game: &str,
+    read: impl FnOnce(&Database, Game, &str) -> Result<T, DbError>,
+) -> CommandResult<T> {
+    let game = parse_game(game)?;
+    let auth = state.auth_status()?;
+    state.with_db(|db| match local_uid(db, &auth, game)? {
+        Some(uid) => Ok(read(db, game, &uid)?),
+        None => Ok(T::default()),
+    })
+}
+
 #[tauri::command(async)]
+pub fn get_event_characters(
+    state: State<'_, AppState>,
+    game: String,
+) -> CommandResult<Vec<EventCharacter>> {
+    event_query(&state, &game, Database::event_characters)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn get_event_diff(
+    state: State<'_, AppState>,
+    game: String,
+    char_id: u32,
+    fetched_at: i64,
+) -> CommandResult<Option<EventDiff>> {
+    event_query(&state, &game, |db, game, uid| {
+        db.event_diff(game, uid, char_id, fetched_at)
+    })
+}
+
+/// 历史变更事件，先筛选角色，再由新到旧取最多 `limit` 条。
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn get_events(
     state: State<'_, AppState>,
     game: String,
     limit: u32,
+    char_id: Option<u32>,
 ) -> CommandResult<Vec<EventRecord>> {
-    let game = parse_game(&game)?;
-    let auth = state.auth_status()?;
-    state.with_db(|db| match local_uid(db, &auth, game)? {
-        Some(uid) => Ok(db.recent_events(game, &uid, limit)?),
-        None => Ok(Vec::new()),
+    event_query(&state, &game, |db, game, uid| {
+        db.filtered_events(game, uid, char_id, limit)
     })
 }
 

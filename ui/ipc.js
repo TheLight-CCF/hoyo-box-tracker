@@ -26,7 +26,10 @@ export const getCharacterDetail = (game, id) =>
 export const getAvatar = (game, id) => invoke("get_avatar", { game, char_id: id });
 /** 武器 / 光锥的图标，`id` 是抽卡统计中的 `weapon_id`。 */
 export const getItemIcon = (game, id) => invoke("get_item_icon", { game, item_id: id });
-export const getEvents = (game, limit) => invoke("get_events", { game, limit });
+export const getEventCharacters = (game) => invoke("get_event_characters", { game });
+export const getEvents = (game, limit, id = null) => invoke("get_events", { game, limit, char_id: id });
+export const getEventDiff = (game, id, time) =>
+  invoke("get_event_diff", { game, char_id: id, fetched_at: time });
 export const getGachaSummary = (game) => invoke("get_gacha_summary", { game });
 export const exportAiContext = (game) => invoke("export_ai_context", { game });
 export const saveAiContext = (game, defaultName) =>

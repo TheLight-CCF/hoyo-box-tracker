@@ -42,9 +42,11 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn Error>> {
     // 在此完成可能失败的初始化，不要放进 Tauri 的 setup 钩子：钩子返回错误会导致 panic。
     let (root, mode) = app_location()?;
-    updater::cleanup_old(mode);
-    let state = AppState::new(&root, mode, default_log_root())?;
-    let app = commands::register(tauri::Builder::default(), state)
+    updater::wait_for_handoff(mode)?;
+    // 单实例插件必须排在其他插件之前，二次启动只唤醒现有窗口。
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| restore_main(app)));
+    let app = commands::register(builder)
         .on_window_event(|window, event| {
             if window.label() == "main"
                 && let WindowEvent::CloseRequested { api, .. } = event
@@ -56,6 +58,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
         })
         .build(tauri::generate_context!())?;
+    // build 已完成插件初始化。仅首个实例创建账号状态、清理备份和注册托盘。
+    app.manage(AppState::new(&root, mode, default_log_root())?);
+    updater::cleanup_old(mode);
     let show = MenuItem::with_id(&app, "show", "显示主窗口", true, None::<&str>)?;
     let quit = MenuItem::with_id(&app, "quit", "退出", true, None::<&str>)?;
     let menu = Menu::with_items(&app, &[&show, &quit])?;

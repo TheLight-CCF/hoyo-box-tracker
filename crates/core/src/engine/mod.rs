@@ -20,5 +20,6 @@ pub use gacha::{
 };
 pub use genshin::convert_genshin;
 pub use hash::build_hash;
+pub(crate) use roster::equip_crit_score;
 pub use roster::{CharacterSummary, SetCount, roster};
 pub use starrail::convert_starrail;
