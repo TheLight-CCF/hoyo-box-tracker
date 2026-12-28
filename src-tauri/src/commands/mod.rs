@@ -3,6 +3,7 @@
 mod auth;
 mod box_image;
 mod checkin;
+pub(crate) use checkin::start_scheduler;
 mod gacha;
 mod icons;
 mod query;

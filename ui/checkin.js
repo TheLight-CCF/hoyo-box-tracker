@@ -72,6 +72,7 @@ function calendar(role, { awards, today, year_month }, error) {
 
 export function createCheckin({ login, open, busyChanged }) {
   let overview, active, startupSettings, midnightTimer, busy = "";
+  let scheduling = false, reloadPending = false;
   let awardErrors = {};
   const failures = new Map();
   const rows = [];
@@ -86,8 +87,22 @@ export function createCheckin({ login, open, busyChanged }) {
   const all = h("input", { type: "checkbox", onchange: () => select(all.checked) });
   const count = muted("");
   const list = h("div", { class: "checkin-list scroll" });
+  const scheduled = h("input", { type: "checkbox", role: "switch",
+    onchange: () => save({ scheduled_checkin: scheduled.checked }) });
+  const time = h("input", { type: "time", required: true, "aria-label": "每日签到时间（北京时间）",
+    onchange: () => {
+      if (!time.value) {
+        time.value = overview.checkin_time;
+        return;
+      }
+      return save({ checkin_time: time.value });
+    } });
+  const schedule = h("section", { class: "checkin-schedule" },
+    h("label", {}, scheduled, "每日定时签到"),
+    h("label", {}, "北京时间", time),
+    h("p", {}, "仅签到已勾选角色。错过时间当天补签，与启动签到共用每日次数。"));
   const sidebar = h("section", { class: "checkin-roles" },
-    h("header", {}, h("h2", {}, "签到角色"), count, h("label", {}, all, "全选")), list);
+    h("header", {}, h("h2", {}, "签到角色"), count, h("label", {}, all, "全选")), list, schedule);
   const detail = h("section", { class: "checkin-calendar scroll" });
   const element = h("section", { id: "checkin", hidden: true, "aria-label": "每日签到" });
 
@@ -95,13 +110,16 @@ export function createCheckin({ login, open, busyChanged }) {
     const roles = overview?.roles ?? [];
     const selected = roles.filter((role) => role.selected);
     const done = (role) => signed(role, overview.today);
-    const locked = !!busy;
+    const locked = !!busy || scheduling;
     element.setAttribute("aria-busy", String(locked));
     const live = { refresh: "正在刷新状态…", startup: "正在自动签到…", save: "正在保存…", load: "正在读取…" };
-    summary.textContent = busy ? live[busy] || "正在签到…" : overview
+    summary.textContent = scheduling ? "正在定时签到…" : busy ? live[busy] || "正在签到…" : overview
       ? `${overview.today}　今日已签 ${roles.filter(done).length} / ${roles.length}` : "";
     auto.disabled = locked || !overview;
     auto.checked = overview?.auto_checkin_on_startup ?? false;
+    scheduled.disabled = time.disabled = locked || !overview;
+    scheduled.checked = overview?.scheduled_checkin ?? false;
+    time.value = overview?.checkin_time ?? "08:00";
     all.disabled = refresh.disabled = locked || !roles.length;
     all.checked = !!roles.length && selected.length === roles.length;
     all.indeterminate = !!selected.length && !all.checked;
@@ -122,6 +140,10 @@ export function createCheckin({ login, open, busyChanged }) {
     busy = value;
     controls();
     busyChanged();
+    if (!busy && reloadPending) {
+      reloadPending = false;
+      if (!element.hidden) void load();
+    }
   }
 
   function showCalendar(role) {
@@ -215,7 +237,7 @@ export function createCheckin({ login, open, busyChanged }) {
   }
 
   async function save(changes) {
-    if (busy) return;
+    if (busy || scheduling) return;
     setBusy("save");
     try {
       await backend.setCheckinPreferences(changes);
@@ -223,7 +245,7 @@ export function createCheckin({ login, open, busyChanged }) {
         const chosen = new Set(changes.checkin_targets.map(key));
         for (const role of overview.roles) role.selected = chosen.has(key(role));
       } else {
-        overview.auto_checkin_on_startup = changes.auto_checkin_on_startup;
+        Object.assign(overview, changes);
       }
     } catch (err) {
       toast(err.message || "签到设置保存失败", { error: true });
@@ -259,7 +281,7 @@ export function createCheckin({ login, open, busyChanged }) {
   }
 
   async function execute(kind, role) {
-    if (busy) return;
+    if (busy || scheduling) return;
     setBusy(kind);
     try {
       if (kind === "refresh") {
@@ -285,5 +307,20 @@ export function createCheckin({ login, open, busyChanged }) {
     if (info?.auto_checkin_on_startup && info.checkin_targets?.length) await execute("startup");
   }
 
-  return { element, actions, load, checkDay, onStartup, get busy() { return !!busy; } };
+  function scheduledStart() {
+    scheduling = true;
+    controls();
+    busyChanged();
+  }
+
+  function scheduledFinish({ Ok, Err }) {
+    scheduling = false;
+    if (Err) toast(Err, { error: true });
+    else announce(Ok, false);
+    reloadPending = true;
+    setBusy(busy);
+  }
+
+  return { element, actions, load, checkDay, onStartup, scheduledStart, scheduledFinish,
+    get busy() { return !!busy || scheduling; } };
 }

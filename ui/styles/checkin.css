@@ -86,8 +86,35 @@ body:has(#checkin[hidden][aria-busy="true"]) #checkin-switch::after {
 }
 
 .checkin-list {
+  flex: 1;
+  min-height: 0;
   padding: 12px 2px 16px 12px;
   section + section { margin-top: 20px; }
+}
+
+.checkin-schedule {
+  display: grid;
+  gap: 10px;
+  padding: 14px 16px;
+  border-top: 1px solid var(--line);
+
+  label:first-child { color: var(--text); font-weight: 600; }
+  label:first-child:has(:checked) { color: var(--accent); }
+  p { color: var(--text-3); font-size: 12px; line-height: 1.6; }
+}
+
+#checkin .checkin-schedule input[type="time"] {
+  margin-left: auto;
+  width: 126px;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  color: var(--text);
+  background: var(--surface-2);
+  font: inherit;
+  color-scheme: dark;
+  &:focus-visible { outline: 2px solid var(--accent); }
 }
 
 .checkin-role {

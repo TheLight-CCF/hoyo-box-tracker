@@ -2,7 +2,7 @@ use hoyo_box_core::fetcher::{CheckinAward, CheckinHome, CheckinInfo, CheckinOutc
 use sha2::{Digest, Sha256};
 
 use super::*;
-use crate::commands::checkin::{CheckinTasks, mock::Api};
+use crate::commands::checkin::{CheckinTasks, mock::Api, scheduled_tick};
 
 const SECOND: &str = "500000002";
 const THIRD: &str = "100000003";
@@ -40,6 +40,162 @@ fn api(app: &TestApp) -> &Api {
 
 fn overview(app: &TestApp) -> Value {
     app.ok("get_checkin_overview", json!({}))
+}
+
+fn tick(app: &TestApp, completed: &mut Option<time::Date>, hour: u8, minute: u8) -> Option<Value> {
+    let date = api(app).today();
+    let utc = date.with_hms(hour, minute, 0).unwrap().assume_utc() - time::Duration::hours(8);
+    let tasks = app.app.state::<CheckinTasks>();
+    let mut started = false;
+    let result =
+        tauri::async_runtime::block_on(scheduled_tick(app.state(), &tasks, utc, completed, || {
+            started = true
+        }));
+    assert_eq!(started, result.is_some());
+    result.map(|items| json!(items.unwrap()))
+}
+
+#[test]
+fn schedule_defaults_off_validates_and_persists_beijing_time() {
+    let app = setup();
+    select(&app, &targets());
+    let initial = overview(&app);
+    assert_eq!(initial["scheduled_checkin"], false);
+    assert_eq!(initial["checkin_time"], "08:00");
+    assert!(tick(&app, &mut None, 23, 59).is_none());
+    for bad in ["", "24:00", "09:60", "1:00", "08:00:00", "+1:00"] {
+        assert_eq!(
+            app.error_code(
+                "set_checkin_preferences",
+                json!({
+                    "scheduled_checkin":true, "checkin_time":bad
+                })
+            ),
+            "INVALID_CHECKIN_TIME"
+        );
+    }
+    assert_eq!(overview(&app)["scheduled_checkin"], false);
+    app.ok(
+        "set_checkin_preferences",
+        json!({"scheduled_checkin":true, "checkin_time":"23:59"}),
+    );
+    let saved = AppState::isolated(&app.root)
+        .unwrap()
+        .settings
+        .checkin_schedule();
+    assert!(saved.scheduled_checkin);
+    assert_eq!(saved.checkin_time, "23:59");
+    assert!(tick(&app, &mut None, 23, 58).is_none());
+    app.ok(
+        "set_checkin_preferences",
+        json!({"scheduled_checkin":false}),
+    );
+    assert!(tick(&app, &mut None, 23, 59).is_none());
+    assert_eq!(overview(&app)["checkin_time"], "23:59");
+    assert!(api(&app).calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn startup_before_schedule_only_leaves_newly_selected_roles_due() {
+    let app = setup();
+    let api = api(&app);
+    let [one, two, _] = targets();
+    select(&app, std::slice::from_ref(&one));
+    app.ok(
+        "set_checkin_preferences",
+        json!({"scheduled_checkin": true}),
+    );
+    api.infos
+        .lock()
+        .unwrap()
+        .push_back(Ok(info(&app, false, 0)));
+    api.signs
+        .lock()
+        .unwrap()
+        .push_back(Err(FetchError::VerificationRequired {
+            retcode: 0,
+            message: "risk".into(),
+        }));
+    let startup = app.ok("run_checkin", json!({"startup_only": true}));
+    assert_eq!(startup[0]["code"], "VERIFICATION_REQUIRED");
+    select(&app, &[one, two]);
+    api.infos.lock().unwrap().push_back(Ok(info(&app, true, 1)));
+    let scheduled = tick(&app, &mut None, 8, 0).unwrap();
+    assert_eq!(scheduled.as_array().unwrap().len(), 1);
+    assert_eq!(scheduled[0]["game_uid"], SECOND);
+    assert_eq!(scheduled[0]["status"], "already_signed");
+}
+
+#[test]
+fn scheduled_catchup_defers_when_busy_and_shares_startup_risk_guard() {
+    let app = setup();
+    let api = api(&app);
+    let [one, _, three] = targets();
+    let mut completed = None;
+    app.ok(
+        "set_checkin_preferences",
+        json!({
+            "checkin_targets":[one,three], "scheduled_checkin":true, "checkin_time":"07:15"
+        }),
+    );
+    assert!(tick(&app, &mut completed, 7, 14).is_none());
+    let tasks = app.app.state::<CheckinTasks>();
+    let guard = tasks.gate.try_lock().unwrap();
+    assert!(tick(&app, &mut completed, 7, 15).is_none());
+    drop(guard);
+    api.infos
+        .lock()
+        .unwrap()
+        .extend([Ok(info(&app, false, 2)), Ok(info(&app, false, 1))]);
+    api.signs.lock().unwrap().extend([
+        Err(FetchError::VerificationRequired {
+            retcode: 0,
+            message: "risk".into(),
+        }),
+        Ok(CheckinOutcome::Signed),
+    ]);
+    let report = tick(&app, &mut completed, 18, 30).unwrap();
+    assert_eq!(report.as_array().unwrap().len(), 2);
+    assert_eq!(report[0]["code"], "VERIFICATION_REQUIRED");
+    assert_eq!(report[1]["mhy_uid"], "2");
+    assert_eq!(report[1]["status"], "signed");
+    assert!(tick(&app, &mut completed, 18, 31).is_none());
+    app.state().close_db();
+    app.ok(
+        "set_checkin_preferences",
+        json!({"auto_checkin_on_startup":true}),
+    );
+    assert_eq!(
+        app.ok("run_checkin", json!({"startup_only":true})),
+        json!([])
+    );
+    assert_eq!(tick(&app, &mut None, 21, 0), Some(json!([])));
+
+    let tomorrow = api.today().next_day().unwrap();
+    *api.date.lock().unwrap() = Some(tomorrow);
+    app.ok("set_checkin_preferences", json!({"checkin_time":"00:00"}));
+    api.infos
+        .lock()
+        .unwrap()
+        .extend([Ok(info(&app, true, 1)), Ok(info(&app, true, 1))]);
+    assert_eq!(
+        tick(&app, &mut completed, 0, 0)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(completed, Some(tomorrow));
+    assert_eq!(
+        api.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.starts_with("sign "))
+            .count(),
+        2
+    );
 }
 
 fn info(app: &TestApp, signed: bool, total: u32) -> CheckinInfo {

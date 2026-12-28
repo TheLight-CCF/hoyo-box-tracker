@@ -102,7 +102,8 @@ test("离线打开按累计次数标记奖励，切换角色不会改动勾选�
   body.all("button").find((b) => b.title === "查看星的签到日历").click();
   assert.equal(body.all("li").filter((cell) => cell["data-state"] === "claimed").length, 2);
   assert.equal(body.all("li").some((cell) => cell["data-state"] === "pending"), false);
-  assert.deepEqual(body.all("input").map((input) => input.checked), [false, true, false]);
+  assert.deepEqual(body.all("input").filter((input) => input.type === "checkbox").map((input) => input.checked),
+    [false, true, false, false]);
   assert.ok(calls.every(([cmd]) => ["get_checkin_overview", "get_checkin_award_icon"].includes(cmd)));
   assert.deepEqual(calls.filter(([cmd]) => cmd === "get_checkin_award_icon").map(([, args]) => args),
     ["genshin", "starrail"].map((game) => ({ game, icon: "https://invalid.example/test.png" })));
@@ -172,6 +173,44 @@ test("勾选只保存三元组，全选可清空，设置失败回滚且开关�
     { checkin_targets: [one, two] }, { checkin_targets: [] }, { auto_checkin_on_startup: true },
     { checkin_targets: [one] }, { auto_checkin_on_startup: false },
   ]);
+  assert.deepEqual(requests("run_checkin"), []);
+});
+
+test("定时时间可先配置再开启，保存失败回滚，定时结果刷新本地状态", async (t) => {
+  const { page, data, body, actions, requests } = setup(t, {
+    set_checkin_preferences: (changes) => {
+      if (changes.checkin_time === "09:10") throw new Error("保存失败");
+      Object.assign(data, changes);
+    },
+  });
+  await page.load();
+  const scheduled = body.all("input").find((input) => input.role === "switch");
+  const time = body.all("input").find((input) => input.type === "time");
+  assert.equal(scheduled.checked, false);
+  assert.equal(time.value, "08:00");
+  time.value = "22:35";
+  await time.events.change();
+  await scheduled.change(true);
+  time.value = "09:10";
+  await time.events.change();
+  assert.equal(time.value, "22:35");
+  assert.equal(scheduled.checked, true);
+  assert.equal(actions.all("input")[0].checked, false);
+  assert.deepEqual(requests("set_checkin_preferences"), [
+    { checkin_time: "22:35" }, { scheduled_checkin: true }, { checkin_time: "09:10" },
+  ]);
+  page.scheduledStart();
+  assert.equal(page.busy, true);
+  assert.equal(actions.button("批量签到").disabled, true);
+  await actions.button("刷新状态").click();
+  const message = "需要人机验证，请前往米游社 App 手动签到";
+  page.scheduledFinish({ Ok: [{ ...one, status: "failed", code: "VERIFICATION_REQUIRED", message }] });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(page.busy, false);
+  assert.match(body.textContent, /人机验证/);
+  assert.match(toasts.textContent, /人机验证/);
+  assert.equal(requests("get_checkin_overview").length, 2);
+  assert.deepEqual(requests("refresh_checkin_status"), []);
   assert.deepEqual(requests("run_checkin"), []);
 });
 

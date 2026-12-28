@@ -359,6 +359,8 @@ navigate({});
 // 只在本次启动时读取一次偏好。切换页面、切换账号和开启开关都不触发自动签到。
 const preferences = backend.getSettings(false);
 checkin.onStartup(preferences);
+window.__TAURI__.event.listen("checkin-started", checkin.scheduledStart);
+window.__TAURI__.event.listen("checkin-finished", ({ payload }) => checkin.scheduledFinish(payload));
 window.addEventListener("focus", checkin.checkDay);
 settings.checkOnStartup(preferences);
 await refreshStatus();

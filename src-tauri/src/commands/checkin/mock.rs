@@ -15,7 +15,7 @@ pub(in crate::commands) struct Api {
 }
 
 impl Api {
-    pub(super) fn today(&self) -> Date {
+    pub(in crate::commands) fn today(&self) -> Date {
         lock(&self.date)
             .unwrap_or_else(|| Date::from_calendar_date(2026, time::Month::December, 31).unwrap())
     }

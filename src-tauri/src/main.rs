@@ -86,6 +86,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
         })
         .build(&app)?;
+    commands::start_scheduler(app.handle().clone());
     app.run(|_, _| {});
     Ok(())
 }

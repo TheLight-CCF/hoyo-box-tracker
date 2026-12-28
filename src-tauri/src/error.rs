@@ -46,6 +46,8 @@ pub enum CommandError {
     CheckinBusy,
     #[error("该账号没有绑定此签到角色，请刷新后重新选择")]
     InvalidCheckinTarget,
+    #[error("请输入有效的北京时间（00:00 至 23:59）")]
+    InvalidCheckinTime,
     #[error("不支持的抽卡记录同步方式：{0}")]
     InvalidGachaMode(String),
     #[error("{game}刚刚同步过，请在 {retry_after_secs} 秒后再试")]
@@ -80,6 +82,7 @@ impl CommandError {
             Self::AccountBusy => "ACCOUNT_BUSY",
             Self::CheckinBusy => "CHECKIN_BUSY",
             Self::InvalidCheckinTarget => "INVALID_CHECKIN_TARGET",
+            Self::InvalidCheckinTime => "INVALID_CHECKIN_TIME",
             Self::CookieOverride => "COOKIE_OVERRIDE",
             Self::InvalidGame(_) => "INVALID_GAME",
             Self::InvalidGachaMode(_) => "INVALID_GACHA_MODE",

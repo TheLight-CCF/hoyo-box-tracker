@@ -36,7 +36,36 @@ struct Preferences {
     check_update_on_startup: bool,
     update_mirror: String,
     auto_checkin_on_startup: bool,
+    #[serde(flatten)]
+    schedule: CheckinSchedule,
     checkin_targets: Vec<CheckinTarget>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct CheckinSchedule {
+    pub scheduled_checkin: bool,
+    pub checkin_time: String,
+}
+
+impl Default for CheckinSchedule {
+    fn default() -> Self {
+        Self {
+            scheduled_checkin: false,
+            checkin_time: "08:00".into(),
+        }
+    }
+}
+
+fn parse_checkin_time(value: &str) -> Option<time::Time> {
+    let (hour, minute) = value.split_once(':')?;
+    if hour.len() != 2
+        || minute.len() != 2
+        || !hour.bytes().chain(minute.bytes()).all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    time::Time::from_hms(hour.parse().ok()?, minute.parse().ok()?, 0).ok()
 }
 
 /// 角色归属也参与匹配，不依赖当前选中的米游社账号。
@@ -62,6 +91,9 @@ impl Settings {
         if updater::validate_mirror(&preferences.update_mirror).is_err() {
             preferences.update_mirror.clear();
         }
+        if parse_checkin_time(&preferences.schedule.checkin_time).is_none() {
+            preferences.schedule = CheckinSchedule::default();
+        }
         Self {
             root: root.to_owned(),
             mode,
@@ -84,6 +116,21 @@ impl Settings {
     pub fn checkin_preferences(&self) -> (bool, Vec<CheckinTarget>) {
         let prefs = lock(&self.preferences);
         (prefs.auto_checkin_on_startup, prefs.checkin_targets.clone())
+    }
+
+    pub fn checkin_schedule(&self) -> CheckinSchedule {
+        lock(&self.preferences).schedule.clone()
+    }
+
+    pub fn due_checkin_targets(&self, now: time::Time) -> Option<Vec<CheckinTarget>> {
+        let prefs = lock(&self.preferences);
+        if !prefs.schedule.scheduled_checkin
+            || prefs.checkin_targets.is_empty()
+            || now < parse_checkin_time(&prefs.schedule.checkin_time)?
+        {
+            return None;
+        }
+        Some(prefs.checkin_targets.clone())
     }
 
     pub fn forget_checkin_targets(&self, uid: Option<&str>) -> io::Result<()> {
@@ -251,8 +298,13 @@ pub fn set_close_behavior(state: State<'_, AppState>, behavior: CloseBehavior) -
 pub fn set_checkin_preferences(
     state: State<'_, AppState>,
     auto_checkin_on_startup: Option<bool>,
+    scheduled_checkin: Option<bool>,
+    checkin_time: Option<String>,
     checkin_targets: Option<Vec<CheckinTarget>>,
 ) -> CommandResult<()> {
+    if checkin_time.as_deref().is_some_and(|value| parse_checkin_time(value).is_none()) {
+        return Err(CommandError::InvalidCheckinTime);
+    }
     let _selection = state.selection.try_read().map_err(|_| CommandError::AccountBusy)?;
     let mut valid = Vec::new();
     if let Some(targets) = &checkin_targets {
@@ -270,6 +322,12 @@ pub fn set_checkin_preferences(
     Ok(state.settings.save(|prefs| {
         if let Some(enabled) = auto_checkin_on_startup {
             prefs.auto_checkin_on_startup = enabled;
+        }
+        if let Some(enabled) = scheduled_checkin {
+            prefs.schedule.scheduled_checkin = enabled;
+        }
+        if let Some(value) = checkin_time {
+            prefs.schedule.checkin_time = value;
         }
         if checkin_targets.is_some() {
             prefs.checkin_targets = valid;

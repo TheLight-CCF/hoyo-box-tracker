@@ -10,12 +10,12 @@ use hoyo_box_core::{
     models::Game,
 };
 use serde::Serialize;
-use tauri::{State, async_runtime::Mutex, ipc::Response};
+use tauri::{Emitter, Manager, State, async_runtime::Mutex, ipc::Response};
 use time::{Date, OffsetDateTime};
 
 use crate::{
     error::{CommandError, CommandResult},
-    settings::CheckinTarget,
+    settings::{CheckinSchedule, CheckinTarget},
     state::AppState,
 };
 
@@ -24,7 +24,7 @@ pub(super) mod mock;
 #[cfg(test)]
 use mock::Api;
 
-/// 两个联网命令共用一把锁。重复点击直接返回，不能排队再次签到。
+/// 手动操作、启动签到与定时任务共用一把锁。
 #[derive(Default)]
 pub(super) struct CheckinTasks {
     pub(super) gate: Mutex<()>,
@@ -47,6 +47,8 @@ struct Role {
 
 #[derive(Serialize)]
 pub(super) struct Overview {
+    #[serde(flatten)]
+    schedule: CheckinSchedule,
     auto_checkin_on_startup: bool,
     today: String,
     year_month: String,
@@ -147,6 +149,7 @@ pub(super) fn get_checkin_overview(
             }
         }
         Ok(Overview {
+            schedule: state.settings.checkin_schedule(),
             auto_checkin_on_startup,
             today,
             year_month,
@@ -170,7 +173,7 @@ pub(super) fn get_checkin_award_icon(
     Ok(Response::new(bytes.unwrap_or_default()))
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(super) struct RoleResult {
     #[serde(flatten)]
     target: CheckinTarget,
@@ -189,7 +192,69 @@ pub(super) struct RefreshResult {
 enum Action {
     Refresh,
     Manual,
-    Startup,
+    Automatic(Date),
+}
+
+fn beijing(utc: OffsetDateTime) -> OffsetDateTime {
+    utc + time::Duration::hours(8)
+}
+
+/// 用系统时间判断是否已到点。短暂休眠只控制检查频率，系统恢复后直接检查当天时间。
+pub(crate) fn start_scheduler(app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut completed = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            let result = scheduled_tick(
+                &app.state::<AppState>(),
+                &app.state::<CheckinTasks>(),
+                OffsetDateTime::now_utc(),
+                &mut completed,
+                || {
+                    let _ = app.emit_to("main", "checkin-started", ());
+                },
+            )
+            .await;
+            if let Some(result) = result {
+                let payload = result.map_err(|err| {
+                    tracing::warn!(code = err.code(), "定时签到失败");
+                    "定时签到失败，请检查本地账号和签到状态"
+                });
+                let _ = app.emit_to("main", "checkin-finished", payload);
+            }
+        }
+    });
+}
+
+pub(super) async fn scheduled_tick(
+    state: &AppState,
+    tasks: &CheckinTasks,
+    utc: OffsetDateTime,
+    completed: &mut Option<Date>,
+    started: impl FnOnce(),
+) -> Option<CommandResult<Vec<RoleResult>>> {
+    let now = beijing(utc);
+    if *completed == Some(now.date()) {
+        return None;
+    }
+    // 占用时留待下一次检查，真正开始后由 SQLite 逐角色去重，跨进程重启仍有效。
+    let _guard = tasks.gate.try_lock().ok()?;
+    let _selection = state.selection.try_read().ok()?;
+    let targets = state.settings.due_checkin_targets(now.time())?;
+    *completed = Some(now.date());
+    started();
+    let mut selected = match roles(state, &targets) {
+        Ok(roles) => roles,
+        Err(err) => return Some(Err(err)),
+    };
+    selected.retain(|role| role.selected);
+    Some(Ok(process(
+        state,
+        &tasks.api,
+        selected,
+        Action::Automatic(now.date()),
+    )
+    .await))
 }
 
 #[tauri::command]
@@ -276,7 +341,7 @@ pub(super) async fn run_checkin(
         roles.retain(|role| role.selected);
     }
     let action = if startup {
-        Action::Startup
+        Action::Automatic(tasks.api.today())
     } else {
         Action::Manual
     };
@@ -288,10 +353,16 @@ async fn process(state: &AppState, api: &Api, roles: Vec<Role>, action: Action) 
     let mut started = false;
     for role in roles {
         let target = &role.target;
-        let day = api.today().to_string();
+        let date = api.today();
+        if let Action::Automatic(expected) = action
+            && date != expected
+        {
+            break;
+        }
+        let day = date.to_string();
         let previous = match state.with_db(|db| {
             let status = db.checkin_status(target.game, &target.game_uid, &target.mhy_uid)?;
-            if action == Action::Startup
+            if matches!(action, Action::Automatic(_))
                 && status
                     .as_ref()
                     .is_some_and(|s| s.info.is_sign && s.info.today == day)
@@ -301,7 +372,7 @@ async fn process(state: &AppState, api: &Api, roles: Vec<Role>, action: Action) 
             if action != Action::Refresh {
                 let first =
                     db.begin_checkin(target.game, &target.game_uid, &target.mhy_uid, &day)?;
-                if action == Action::Startup && !first {
+                if matches!(action, Action::Automatic(_)) && !first {
                     return Ok(None);
                 }
             }
@@ -485,7 +556,7 @@ pub(super) struct Api;
 impl Api {
     fn today(&self) -> Date {
         // 国服按北京时间换日，即使电脑设在其他时区也不受影响。
-        (OffsetDateTime::now_utc() + time::Duration::hours(8)).date()
+        beijing(OffsetDateTime::now_utc()).date()
     }
 
     async fn cache_icons(&self, state: &AppState, game: Game, awards: &[CheckinAward]) {
