@@ -105,7 +105,7 @@ impl Device {
             Some(retcode) => {
                 let message =
                     data_str(envelope, "/msg").unwrap_or_else(|_| "无附加信息".to_owned());
-                return Err(FetchError::Api { retcode, message });
+                return Err(FetchError::from_retcode(retcode, message));
             }
             None => return Err(FetchError::InvalidResponse("缺少 data/code".to_owned())),
         }

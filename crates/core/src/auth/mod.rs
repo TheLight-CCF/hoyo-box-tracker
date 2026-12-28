@@ -160,6 +160,13 @@ pub struct MhyAuth {
     authkey_url: String,
 }
 
+#[derive(Clone, Copy)]
+enum DeviceUse<'a> {
+    Sync,
+    Login(&'a str),
+    Checkin,
+}
+
 impl MhyAuth {
     pub fn new(store: CredentialStore) -> Result<Self, AuthError> {
         let http = Client::builder()
@@ -323,15 +330,28 @@ impl MhyAuth {
     ///
     /// 手动指定了 Cookie 或设备标识时不做任何事。
     pub async fn ensure_device_fp(&self, config: &mut AppConfig) -> Result<(), AuthError> {
+        self.fill_device(config, DeviceUse::Sync).await
+    }
+
+    /// 签到遇到指纹登记错误时必须停止，不能用旧指纹继续请求。
+    pub async fn ensure_checkin_device(&self, config: &mut AppConfig) -> Result<(), AuthError> {
+        self.fill_device(config, DeviceUse::Checkin).await
+    }
+
+    async fn fill_device(
+        &self,
+        config: &mut AppConfig,
+        usage: DeviceUse<'_>,
+    ) -> Result<(), AuthError> {
         if let Some(uid) = &config.device_account {
-            let device = self.ensure_device(uid, None).await?;
+            let device = self.ensure_device(uid, usage).await?;
             config.device_id = Some(device.device_id);
             config.device_fp = Some(device.device_fp);
         }
         Ok(())
     }
 
-    async fn ensure_device(&self, uid: &str, login: Option<&str>) -> Result<Device, AuthError> {
+    async fn ensure_device(&self, uid: &str, usage: DeviceUse<'_>) -> Result<Device, AuthError> {
         let saved = self
             .store
             .account(uid)?
@@ -341,11 +361,16 @@ impl MhyAuth {
             return Ok(saved);
         }
 
+        let login = match usage {
+            DeviceUse::Login(id) => Some(id),
+            _ => None,
+        };
         if let Some(id) = login {
             self.store.check_login(id)?;
         }
         let device = match self.register_device(saved.clone().seeded()).await {
             Ok(device) => device,
+            Err(err) if matches!(usage, DeviceUse::Checkin) => return Err(AuthError::Api(err)),
             // 旧指纹通常仍然可用，刷新失败不应妨碍本次同步。
             Err(err) if saved.fp().is_some() => {
                 tracing::warn!(code = err.code(), "刷新设备指纹失败，沿用旧指纹：{err}");
@@ -409,7 +434,10 @@ impl MhyAuth {
 
         // 登录本身已成功并保存，以下步骤失败时都可以稍后重试。
         self.store.check_login(device_id)?;
-        if let Err(err) = self.ensure_device(&account.uid, Some(device_id)).await {
+        if let Err(err) = self
+            .ensure_device(&account.uid, DeviceUse::Login(device_id))
+            .await
+        {
             tracing::warn!(code = err.code(), "{err}，将在下次同步时重试");
         }
         self.store.check_login(device_id)?;
@@ -760,6 +788,23 @@ mod tests {
             assert_eq!(request["seed_id"], "seed-1");
             assert_eq!(request["device_fp"], "38d8000000001");
         }
+    }
+
+    #[tokio::test]
+    async fn checkin_never_falls_back_to_expired_fingerprint_on_verification() {
+        let temp = TempStore::new();
+        let mut account = store_tests::account("1");
+        account.device.device_fp = "38d8000000001".into();
+        account.device.device_fp_time = 1;
+        temp.store.upsert(account).unwrap();
+        let (url, _requests) = fake_fp_service(vec![json!({"code": 1034, "msg": "risk"})]);
+        let mut config = saved_config("1");
+        let error = auth_with(&temp, url)
+            .ensure_checkin_device(&mut config)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "VERIFICATION_REQUIRED");
+        assert!(config.device_fp.is_none());
     }
 
     #[tokio::test]

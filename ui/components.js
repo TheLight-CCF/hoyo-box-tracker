@@ -2,9 +2,9 @@
 
 import { h } from "./dom.js";
 import { GAMES, activePieces, effectiveCount, isEffective, substatTier, upgradeCount } from "./games.js";
-import { getAvatar, getItemIcon } from "./ipc.js";
+import { getAvatar, getCheckinAwardIcon, getItemIcon } from "./ipc.js";
 
-const READERS = { avatar: getAvatar, item: getItemIcon };
+const READERS = { avatar: getAvatar, item: getItemIcon, award: getCheckinAwardIcon };
 /** 已读取的图片地址。没有缓存的图片不记录，同步补齐后再次展示时会重新读取。 */
 const imageUrls = new Map();
 
@@ -36,6 +36,11 @@ export function avatar(game, character, ...overlay) {
 /** 武器 / 光锥的图标。 */
 export function itemIcon(game, item) {
   return picture("item", game, item);
+}
+
+/** 奖励地址只用作本地图标缓存的键，图片来源始终为 IPC 返回的 PNG。 */
+export function awardIcon(game, award) {
+  return picture("award", game, { id: award.icon, name: award.name });
 }
 
 /** 元素 / 属性。`short` 只显示首字（如「量」），用于空间有限且需要对齐的列表。 */

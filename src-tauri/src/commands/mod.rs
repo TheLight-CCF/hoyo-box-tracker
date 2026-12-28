@@ -2,6 +2,7 @@
 
 mod auth;
 mod box_image;
+mod checkin;
 mod gacha;
 mod icons;
 mod query;
@@ -21,6 +22,7 @@ use crate::{
 pub fn register<R: Runtime>(builder: Builder<R>) -> Builder<R> {
     builder
         .manage(updater::Updater::default())
+        .manage(checkin::CheckinTasks::default())
         .invoke_handler(tauri::generate_handler![
             auth::start_qr_login,
             auth::poll_qr_login,
@@ -30,6 +32,11 @@ pub fn register<R: Runtime>(builder: Builder<R>) -> Builder<R> {
             settings::get_settings,
             settings::set_close_behavior,
             settings::set_update_preferences,
+            settings::set_checkin_preferences,
+            checkin::get_checkin_overview,
+            checkin::get_checkin_award_icon,
+            checkin::refresh_checkin_status,
+            checkin::run_checkin,
             updater::check_for_updates,
             updater::install_update,
             settings::open_data_directory,

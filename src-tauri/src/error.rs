@@ -42,6 +42,10 @@ pub enum CommandError {
     CookieOverride,
     #[error("正在同步或更新账号，请稍后再试")]
     AccountBusy,
+    #[error("正在签到或刷新签到状态，请稍候")]
+    CheckinBusy,
+    #[error("该账号没有绑定此签到角色，请刷新后重新选择")]
+    InvalidCheckinTarget,
     #[error("不支持的抽卡记录同步方式：{0}")]
     InvalidGachaMode(String),
     #[error("{game}刚刚同步过，请在 {retry_after_secs} 秒后再试")]
@@ -74,6 +78,8 @@ impl CommandError {
             Self::QrImage(_) => "QR_IMAGE",
             Self::QrLoginNotFound => "QR_LOGIN_NOT_FOUND",
             Self::AccountBusy => "ACCOUNT_BUSY",
+            Self::CheckinBusy => "CHECKIN_BUSY",
+            Self::InvalidCheckinTarget => "INVALID_CHECKIN_TARGET",
             Self::CookieOverride => "COOKIE_OVERRIDE",
             Self::InvalidGame(_) => "INVALID_GAME",
             Self::InvalidGachaMode(_) => "INVALID_GACHA_MODE",

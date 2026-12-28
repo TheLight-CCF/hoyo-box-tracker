@@ -41,6 +41,12 @@ export const switchAccount = (uid, game) => invoke("switch_account", { uid, game
 export const setAccountNote = (uid, note) => invoke("set_account_note", { uid, note });
 export const removeAccount = (uid) => invoke("remove_account", { uid });
 export const getSettings = (includeStats = true) => invoke("get_settings", { includeStats });
+export const getCheckinOverview = () => invoke("get_checkin_overview");
+export const getCheckinAwardIcon = (game, icon) => invoke("get_checkin_award_icon", { game, icon });
+export const setCheckinPreferences = (changes) => invoke("set_checkin_preferences", changes);
+export const refreshCheckinStatus = () => invoke("refresh_checkin_status");
+export const runCheckin = (target = null, startupOnly = false) =>
+  invoke("run_checkin", { target, startup_only: startupOnly });
 export const setUpdatePreferences = (changes) => invoke("set_update_preferences", changes);
 export const checkForUpdates = () => invoke("check_for_updates");
 export const installUpdate = (version) => invoke("install_update", { version });

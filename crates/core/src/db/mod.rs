@@ -110,13 +110,17 @@ CREATE TABLE IF NOT EXISTS checkin_awards (
 CREATE TABLE IF NOT EXISTS checkin_status (
     game            TEXT    NOT NULL,
     uid             TEXT    NOT NULL,
+    mhy_uid         TEXT    NOT NULL,
+    attempt_day     TEXT    NOT NULL DEFAULT '',
     today           TEXT    NOT NULL,
     is_sign         INTEGER NOT NULL,
     total_sign_day  INTEGER NOT NULL,
     sign_cnt_missed INTEGER NOT NULL,
     last_checked_at INTEGER NOT NULL,
     last_result     TEXT,
-    PRIMARY KEY (game, uid)
+    error_day       TEXT,
+    error_code      TEXT,
+    PRIMARY KEY (game, uid, mhy_uid)
 ) WITHOUT ROWID;
 ";
 
@@ -212,8 +216,11 @@ pub struct CheckinStatus {
     pub info: CheckinInfo,
     /// 毫秒时间戳。
     pub last_checked_at: i64,
-    /// 最近的签到结果码，尚未提交签到时为 None。不要保存原始响应。
+    /// 最近的本地结果提示。不要保存原始响应。
     pub last_result: Option<String>,
+    /// 失败时的北京时间日期。状态查询也可能失败，不能用上次成功查询的 today 代替。
+    pub error_day: Option<String>,
+    pub error_code: Option<String>,
 }
 
 pub struct Database {
@@ -230,8 +237,27 @@ impl Database {
         Self::init(Connection::open(path)?)
     }
 
-    fn init(conn: Connection) -> Result<Self, DbError> {
+    fn init(mut conn: Connection) -> Result<Self, DbError> {
         conn.execute_batch(SCHEMA)?;
+        // 早期签到缓存没有通行证归属。保留旧行，但不能把它的签到结果分配给任意新账号。
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let has_owner: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('checkin_status') WHERE name='mhy_uid')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_owner {
+            tx.execute_batch("ALTER TABLE checkin_status RENAME TO checkin_status_legacy")?;
+            tx.execute_batch(SCHEMA)?;
+            tx.execute_batch(
+                "INSERT INTO checkin_status
+                    (game, uid, mhy_uid, today, is_sign, total_sign_day, sign_cnt_missed, last_checked_at, last_result)
+                 SELECT game, uid, '', today, is_sign, total_sign_day, sign_cnt_missed, last_checked_at, last_result
+                 FROM checkin_status_legacy;
+                 DROP TABLE checkin_status_legacy;",
+            )?;
+        }
+        tx.commit()?;
         Ok(Self { conn })
     }
 
@@ -579,6 +605,15 @@ impl Database {
         Ok(records.collect::<Result<_, _>>()?)
     }
 
+    /// 用唯一键原子占位，即使有多个进程也只有写入者能请求当月日历。
+    pub fn begin_checkin_awards(&self, game: Game, year_month: &str) -> Result<bool, DbError> {
+        Ok(self.conn.execute(
+            "INSERT INTO checkin_awards (game, year_month, awards) VALUES (?1, ?2, '[]')
+             ON CONFLICT (game, year_month) DO NOTHING",
+            params![game.as_str(), year_month],
+        )? == 1)
+    }
+
     /// 一次替换整月的奖励，`year_month` 为服务器年月（YYYY-MM）。
     pub fn upsert_checkin_awards(
         &self,
@@ -610,37 +645,63 @@ impl Database {
         Ok(json.as_deref().map(serde_json::from_str).transpose()?)
     }
 
+    /// 先登记再联网。启动任务只有在当天首次登记时才可执行，手动签到也会留下登记。
+    pub fn begin_checkin(
+        &self,
+        game: Game,
+        uid: &str,
+        mhy_uid: &str,
+        day: &str,
+    ) -> Result<bool, DbError> {
+        Ok(self.conn.execute(
+            "INSERT INTO checkin_status
+                (game, uid, mhy_uid, attempt_day, today, is_sign, total_sign_day, sign_cnt_missed, last_checked_at)
+             VALUES (?1, ?2, ?3, ?4, '', 0, 0, 0, 0)
+             ON CONFLICT (game, uid, mhy_uid) DO UPDATE SET attempt_day = excluded.attempt_day
+             WHERE checkin_status.attempt_day <> excluded.attempt_day",
+            params![game.as_str(), uid, mhy_uid, day],
+        )? == 1)
+    }
+
     /// 较早发出的查询即使更晚写入，也不能覆盖较新的状态。
     pub fn upsert_checkin_status(
         &self,
         game: Game,
         uid: &str,
+        mhy_uid: &str,
         status: &CheckinStatus,
     ) -> Result<(), DbError> {
         let info = &status.info;
         self.conn.execute(
             "INSERT INTO checkin_status
-                (game, uid, today, is_sign, total_sign_day, sign_cnt_missed, last_checked_at, last_result)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT (game, uid) DO UPDATE SET
+                (game, uid, today, is_sign, total_sign_day, sign_cnt_missed, last_checked_at, last_result, mhy_uid, error_day, error_code)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT (game, uid, mhy_uid) DO UPDATE SET
                 today = excluded.today,
                 is_sign = excluded.is_sign,
                 total_sign_day = excluded.total_sign_day,
                 sign_cnt_missed = excluded.sign_cnt_missed,
                 last_checked_at = excluded.last_checked_at,
-                last_result = excluded.last_result
+                last_result = excluded.last_result,
+                error_day = excluded.error_day,
+                error_code = excluded.error_code
              WHERE excluded.last_checked_at >= checkin_status.last_checked_at",
             params![game.as_str(), uid, info.today, info.is_sign, info.total_sign_day,
-                info.sign_cnt_missed, status.last_checked_at, status.last_result],
+                info.sign_cnt_missed, status.last_checked_at, status.last_result, mhy_uid, status.error_day, status.error_code],
         )?;
         Ok(())
     }
 
-    pub fn checkin_status(&self, game: Game, uid: &str) -> Result<Option<CheckinStatus>, DbError> {
+    pub fn checkin_status(
+        &self,
+        game: Game,
+        uid: &str,
+        mhy_uid: &str,
+    ) -> Result<Option<CheckinStatus>, DbError> {
         Ok(self.conn.query_row(
-            "SELECT today, is_sign, total_sign_day, sign_cnt_missed, last_checked_at, last_result
-             FROM checkin_status WHERE game = ?1 AND uid = ?2",
-            params![game.as_str(), uid],
+            "SELECT today, is_sign, total_sign_day, sign_cnt_missed, last_checked_at, last_result, error_day, error_code
+             FROM checkin_status WHERE game = ?1 AND uid = ?2 AND mhy_uid = ?3 AND last_checked_at > 0",
+            params![game.as_str(), uid, mhy_uid],
             |row| Ok(CheckinStatus {
                 info: CheckinInfo {
                     today: row.get(0)?,
@@ -650,6 +711,8 @@ impl Database {
                 },
                 last_checked_at: row.get(4)?,
                 last_result: row.get(5)?,
+                error_day: row.get(6)?,
+                error_code: row.get(7)?,
             }),
         ).optional()?)
     }
@@ -1339,6 +1402,38 @@ mod tests {
     }
 
     #[test]
+    fn legacy_checkin_migration_preserves_unassigned_rows_and_reservations_are_scoped() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE checkin_status (
+                game TEXT, uid TEXT, today TEXT, is_sign INTEGER, total_sign_day INTEGER,
+                sign_cnt_missed INTEGER, last_checked_at INTEGER, last_result TEXT,
+                PRIMARY KEY (game, uid)
+             ) WITHOUT ROWID;
+             INSERT INTO checkin_status VALUES ('genshin','1','2026-12-31',1,10,0,1,'signed');",
+        )
+        .unwrap();
+        let db = Database::init(conn).unwrap();
+        let game = Game::Genshin;
+        assert!(
+            db.checkin_status(game, "1", "")
+                .unwrap()
+                .unwrap()
+                .info
+                .is_sign
+        );
+        assert!(db.checkin_status(game, "1", "a").unwrap().is_none());
+        assert!(db.begin_checkin(game, "1", "a", "2026-12-31").unwrap());
+        let db = Database::init(db.conn).unwrap();
+        assert!(!db.begin_checkin(game, "1", "a", "2026-12-31").unwrap());
+        assert!(db.begin_checkin(game, "1", "b", "2026-12-31").unwrap());
+        assert!(db.begin_checkin(game, "1", "a", "2027-01-01").unwrap());
+        assert!(db.begin_checkin_awards(game, "2026-12").unwrap());
+        assert!(!db.begin_checkin_awards(game, "2026-12").unwrap());
+        assert!(db.begin_checkin_awards(game, "2027-01").unwrap());
+    }
+
+    #[test]
     fn latest_checkin_status_is_isolated_by_game_and_uid() {
         let db = memory();
         let before = CheckinStatus {
@@ -1350,6 +1445,8 @@ mod tests {
             },
             last_checked_at: 1_800_000_000_000,
             last_result: None,
+            error_day: None,
+            error_code: None,
         };
         let after = CheckinStatus {
             info: CheckinInfo {
@@ -1360,27 +1457,33 @@ mod tests {
             },
             last_checked_at: before.last_checked_at + 1,
             last_result: Some("signed".into()),
+            error_day: None,
+            error_code: None,
         };
         let other = "500000002";
-        assert_eq!(db.checkin_status(Game::Genshin, UID).unwrap(), None);
+        assert_eq!(db.checkin_status(Game::Genshin, UID, "1").unwrap(), None);
         for (game, uid) in [
             (Game::Genshin, UID),
             (Game::StarRail, UID),
             (Game::Genshin, other),
         ] {
-            db.upsert_checkin_status(game, uid, &before).unwrap();
+            db.upsert_checkin_status(game, uid, "1", &before).unwrap();
         }
-        db.upsert_checkin_status(Game::Genshin, UID, &after)
+        db.upsert_checkin_status(Game::Genshin, UID, "1", &after)
             .unwrap();
-        db.upsert_checkin_status(Game::Genshin, UID, &before)
+        db.upsert_checkin_status(Game::Genshin, UID, "1", &before)
             .unwrap();
-        assert_eq!(db.checkin_status(Game::Genshin, UID).unwrap(), Some(after));
         assert_eq!(
-            db.checkin_status(Game::StarRail, UID).unwrap(),
+            db.checkin_status(Game::Genshin, UID, "1").unwrap(),
+            Some(after)
+        );
+        assert_eq!(db.checkin_status(Game::Genshin, UID, "2").unwrap(), None);
+        assert_eq!(
+            db.checkin_status(Game::StarRail, UID, "1").unwrap(),
             Some(before.clone())
         );
         assert_eq!(
-            db.checkin_status(Game::Genshin, other).unwrap(),
+            db.checkin_status(Game::Genshin, other, "1").unwrap(),
             Some(before)
         );
     }

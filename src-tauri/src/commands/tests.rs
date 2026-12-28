@@ -1,5 +1,7 @@
 //! 通过 Tauri 的模拟运行时调用真实登记的命令，核对前端实际收到的 JSON。全程离线。
 
+mod checkin;
+
 use std::{collections::BTreeMap, env, fs, path::PathBuf, thread};
 
 use hoyo_box_core::{

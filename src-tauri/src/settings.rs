@@ -7,7 +7,9 @@ use std::{
     sync::Mutex,
 };
 
-use hoyo_box_core::{avatars::DEFAULT_AVATAR_DIR, db::DEFAULT_DB_PATH, models::Game, paths::RunMode};
+use hoyo_box_core::{
+    avatars::DEFAULT_AVATAR_DIR, db::DEFAULT_DB_PATH, fetcher::game_biz, models::Game, paths::RunMode,
+};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -33,6 +35,16 @@ struct Preferences {
     close_behavior: CloseBehavior,
     check_update_on_startup: bool,
     update_mirror: String,
+    auto_checkin_on_startup: bool,
+    checkin_targets: Vec<CheckinTarget>,
+}
+
+/// 角色归属也参与匹配，不依赖当前选中的米游社账号。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct CheckinTarget {
+    pub mhy_uid: String,
+    pub game: Game,
+    pub game_uid: String,
 }
 
 pub struct Settings {
@@ -67,6 +79,19 @@ impl Settings {
 
     pub fn update_mirror(&self) -> String {
         lock(&self.preferences).update_mirror.clone()
+    }
+
+    pub fn checkin_preferences(&self) -> (bool, Vec<CheckinTarget>) {
+        let prefs = lock(&self.preferences);
+        (prefs.auto_checkin_on_startup, prefs.checkin_targets.clone())
+    }
+
+    pub fn forget_checkin_targets(&self, uid: Option<&str>) -> io::Result<()> {
+        let remove = |target: &CheckinTarget| uid.is_none_or(|id| id == target.mhy_uid);
+        if !lock(&self.preferences).checkin_targets.iter().any(remove) {
+            return Ok(());
+        }
+        self.save(|prefs| prefs.checkin_targets.retain(|target| !remove(target)))
     }
 
     fn save(&self, edit: impl FnOnce(&mut Preferences)) -> io::Result<()> {
@@ -152,25 +177,32 @@ fn images(root: &Path, clear: bool) -> io::Result<Stats> {
         if !directory(&folder)? {
             continue;
         }
-        scan_images(&folder, clear, &mut stats)?;
-        let items = folder.join("items");
-        if directory(&items)? {
-            scan_images(&items, clear, &mut stats)?;
+        scan_images(&folder, clear, &mut stats, false)?;
+        for subdir in ["items", "checkin"] {
+            let path = folder.join(subdir);
+            if directory(&path)? {
+                scan_images(&path, clear, &mut stats, subdir == "checkin")?;
+            }
         }
     }
     Ok(stats)
 }
 
-fn scan_images(dir: &Path, clear: bool, stats: &mut Stats) -> io::Result<()> {
+fn scan_images(dir: &Path, clear: bool, stats: &mut Stats, checkin: bool) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Some(id) = name.strip_suffix(".png").and_then(|s| s.parse::<u32>().ok()) else {
+        let Some(key) = name.strip_suffix(".png") else {
             continue;
         };
-        if name != format!("{id}.png") {
+        let known = if checkin {
+            key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        } else {
+            key.parse::<u32>().is_ok_and(|id| key == id.to_string())
+        };
+        if !known {
             continue;
         }
         if let Some(meta) = metadata(&path)?.filter(|m| m.is_file()) {
@@ -213,6 +245,36 @@ pub fn get_settings(
 #[tauri::command(async)]
 pub fn set_close_behavior(state: State<'_, AppState>, behavior: CloseBehavior) -> CommandResult<()> {
     Ok(state.settings.save(|p| p.close_behavior = behavior)?)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn set_checkin_preferences(
+    state: State<'_, AppState>,
+    auto_checkin_on_startup: Option<bool>,
+    checkin_targets: Option<Vec<CheckinTarget>>,
+) -> CommandResult<()> {
+    let _selection = state.selection.try_read().map_err(|_| CommandError::AccountBusy)?;
+    let mut valid = Vec::new();
+    if let Some(targets) = &checkin_targets {
+        let accounts = state.auth.store().list_accounts()?.accounts;
+        for target in targets {
+            if !valid.contains(target) && accounts.iter().any(|account| {
+                account.uid == target.mhy_uid && account.game_roles.iter().any(|role| {
+                    role.game_biz == game_biz(target.game) && role.game_uid == target.game_uid
+                })
+            }) {
+                valid.push(target.clone());
+            }
+        }
+    }
+    Ok(state.settings.save(|prefs| {
+        if let Some(enabled) = auto_checkin_on_startup {
+            prefs.auto_checkin_on_startup = enabled;
+        }
+        if checkin_targets.is_some() {
+            prefs.checkin_targets = valid;
+        }
+    })?)
 }
 
 #[tauri::command(async, rename_all = "snake_case")]

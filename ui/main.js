@@ -1,5 +1,6 @@
 // 入口：切换游戏与视图、同步、账号，以及快捷键。
 
+import { createCheckin } from "./checkin.js";
 import { formatTime, h, notice } from "./dom.js";
 import { GAMES } from "./games.js";
 import * as backend from "./ipc.js";
@@ -38,6 +39,12 @@ const settings = createSettings({
   manage: () => navigate({ view: "settings" }),
   usesEnvCookie,
 });
+const checkin = createCheckin({
+  login: startLogin,
+  open: () => navigate({ view: "checkin" }),
+  busyChanged: renderIdentityState,
+});
+const pages = { settings, checkin };
 let changingAccount = false;
 let generation = 0;
 
@@ -68,25 +75,27 @@ let view = "box";
 function navigate(target) {
   $("#account").hidePopover();
   $("#game-accounts").hidePopover();
-  if (view === "settings" && !target.view && target.game) target.view = "box";
+  if (pages[view] && !target.view && target.game) target.view = "box";
   ({ game, view } = { game, view, ...target });
   localStorage.setItem(LAST_GAME, game);
-  document.documentElement.dataset.game = game;
+  document.documentElement.dataset.game = view === "checkin" ? "checkin" : game;
   renderNavigation();
   for (const [name, workspace] of Object.entries(workspaces)) {
-    workspace.element.hidden = view === "settings" || name !== game;
+    workspace.element.hidden = !!pages[view] || name !== game;
   }
-  settings.element.hidden = view !== "settings";
-  $("#settings-switch").ariaCurrent = view === "settings" ? "page" : null;
+  for (const [name, page] of Object.entries(pages)) {
+    page.element.hidden = view !== name;
+    $(`#${name}-switch`).ariaCurrent = view === name ? "page" : null;
+  }
   renderCommandBar();
-  if (view === "settings") return settings.load();
+  if (pages[view]) return pages[view].load();
   return workspaces[game].show(view);
 }
 
 /** 只展开当前游戏的分支；收起的分支设为 inert，Tab 键不会进入其中。 */
 function renderNavigation() {
   for (const branch of document.querySelectorAll("[data-game-branch]")) {
-    const expanded = branch.dataset.gameBranch === game;
+    const expanded = !pages[view] && branch.dataset.gameBranch === game;
     branch.dataset.expanded = expanded;
     branch.querySelector("[data-game-switch]").ariaExpanded = String(expanded);
     branch.querySelector(".nav-children").inert = !expanded;
@@ -99,10 +108,10 @@ function renderNavigation() {
 
 function renderCommandBar() {
   for (const item of document.querySelectorAll(".command-bar > :not(h1)")) {
-    item.hidden = view === "settings";
+    item.hidden = item === checkin.actions ? view !== "checkin" : !!pages[view];
   }
-  if (view === "settings") {
-    $("#game-name").textContent = "设置";
+  if (pages[view]) {
+    $("#game-name").textContent = view === "checkin" ? "每日签到" : "设置";
     return;
   }
   const role = status?.auth[game];
@@ -125,7 +134,7 @@ function identityFallback() {
 }
 
 function isSyncing() {
-  return syncing.size > 0 || Object.values(workspaces).some((workspace) => workspace.syncing);
+  return checkin.busy || syncing.size > 0 || Object.values(workspaces).some((workspace) => workspace.syncing);
 }
 
 function renderIdentityState() {
@@ -308,13 +317,15 @@ for (const button of document.querySelectorAll("[data-view-switch]")) {
     navigate({ game: button.dataset.gameTarget, view: button.dataset.viewSwitch }),
   );
 }
-$("#settings-switch").addEventListener("click", () => navigate({ view: "settings" }));
+for (const view of Object.keys(pages)) {
+  $(`#${view}-switch`).addEventListener("click", () => navigate({ view }));
+}
 $("#sync").addEventListener("click", () => (isLoggedOut() ? startLogin() : sync(game)));
 $("#sync-all").addEventListener("click", () => sync("all"));
 
 document.addEventListener("keydown", (event) => {
   // 输入法组字期间，Esc 等按键属于输入法。
-  if (event.isComposing || changingAccount || view === "settings") return;
+  if (event.isComposing || changingAccount || pages[view]) return;
   // 对话框与账号面板自行处理 Esc，打开期间不响应其他快捷键。
   if (document.querySelector("dialog[open], :popover-open")) return;
   const typing = event.target.matches("input");
@@ -341,11 +352,16 @@ document.addEventListener("contextmenu", (event) => {
   if (!canCopy && !event.target.closest("input")) event.preventDefault();
 });
 
-$("main").append(settings.element);
+$(".command-bar").append(checkin.actions);
+$("main").append(settings.element, checkin.element);
 resetWorkspaces();
 navigate({});
+// 只在本次启动时读取一次偏好。切换页面、切换账号和开启开关都不触发自动签到。
+const preferences = backend.getSettings(false);
+checkin.onStartup(preferences);
+window.addEventListener("focus", checkin.checkDay);
+settings.checkOnStartup(preferences);
 await refreshStatus();
 // 先读取当前的游戏，尽快显示内容。
 await refreshWorkspaces([game]);
 await refreshWorkspaces(NAMES.filter((name) => name !== game));
-settings.checkOnStartup();

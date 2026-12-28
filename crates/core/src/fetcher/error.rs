@@ -50,7 +50,7 @@ pub enum FetchError {
 
 impl FetchError {
     /// 将非 0 的 `retcode` 归类。
-    pub(super) fn from_retcode(retcode: i64, message: String) -> Self {
+    pub(crate) fn from_retcode(retcode: i64, message: String) -> Self {
         match retcode {
             -100 | -101 | -111 | 10001 | 10103 => Self::LoginExpired { retcode, message },
             1034 | 5003 | 10035 | 10041 => Self::VerificationRequired { retcode, message },

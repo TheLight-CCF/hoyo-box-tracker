@@ -78,7 +78,8 @@ pub fn get_auth_status(state: State<'_, AppState>) -> CommandResult<AuthStatus> 
 pub fn logout(state: State<'_, AppState>) -> CommandResult<()> {
     let _selection = state.selection.try_write().map_err(|_| CommandError::AccountBusy)?;
     state.cancel_qr_login(None);
-    Ok(state.auth.logout()?)
+    state.auth.logout()?;
+    Ok(state.settings.forget_checkin_targets(None)?)
 }
 
 #[tauri::command(async)]
@@ -114,5 +115,6 @@ pub fn set_account_note(state: State<'_, AppState>, uid: String, note: String) -
 #[tauri::command(async)]
 pub fn remove_account(state: State<'_, AppState>, uid: String) -> CommandResult<()> {
     let _selection = state.selection.try_write().map_err(|_| CommandError::AccountBusy)?;
-    Ok(state.auth.store().remove_account(&uid)?)
+    state.auth.store().remove_account(&uid)?;
+    Ok(state.settings.forget_checkin_targets(Some(&uid))?)
 }

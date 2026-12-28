@@ -140,9 +140,9 @@ function updateControls(manage, isSyncing) {
     }
   }
 
-  async function checkOnStartup() {
+  async function checkOnStartup(preferences = backend.getSettings(false)) {
     try {
-      const info = await backend.getSettings(false);
+      const info = await preferences;
       load(info);
       if (info.check_update_on_startup) await checkVersion(true);
     } catch {
@@ -174,7 +174,7 @@ export function createSettings({ login, change, manage, usesEnvCookie, currentGa
         h("h2", {}, "关于"),
         h("p", {}, "Hoyo Box Tracker　", version),
         updates.element,
-        muted("账号凭证与游戏记录保存在本机，不在后台自动同步。检查更新不会发送账号信息。"),
+        muted("凭证与游戏记录保存在本机。启动时自动签到只处理已勾选的角色，检查更新不会发送账号信息。"),
         muted("登录凭证以明文保存，请勿分享数据目录。AI 导出不含 UID 和昵称。"),
       ),
     ),
