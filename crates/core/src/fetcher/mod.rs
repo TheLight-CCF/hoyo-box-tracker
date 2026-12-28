@@ -1,5 +1,6 @@
 //! 国服米游社拉取层：只负责 HTTP、DS 签名与原始 JSON，不涉及存储和 Diff。
 
+mod checkin;
 mod client;
 pub mod constants;
 pub(crate) mod ds;
@@ -14,6 +15,7 @@ mod starrail_gacha_act;
 use serde_json::Value;
 
 use crate::models::ItemIcon;
+pub use checkin::{CheckinAward, CheckinClient, CheckinHome, CheckinInfo, CheckinOutcome};
 pub use client::MysClient;
 pub(crate) use client::{execute, read_limited};
 pub use error::FetchError;

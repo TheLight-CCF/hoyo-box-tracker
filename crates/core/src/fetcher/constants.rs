@@ -70,12 +70,30 @@ pub const STARRAIL_GACHA_LOG_URL: &str =
 pub const STARRAIL_COLLAB_GACHA_LOG_URL: &str =
     "https://public-operation-hkrpg.mihoyo.com/common/hkrpg_gacha_record/api/getLdGachaLog";
 
-// 米游社「跃迁记录统计」页，核对自官方页面的脚本与文案配置：
-// <https://act.mihoyo.com/sr/event/gt-aio/gacha-records/index.html>
-
 /// 活动页的 `Origin`。
 pub const ACT_ORIGIN: &str = "https://act.mihoyo.com";
 pub const ACT_REFERER: &str = "https://act.mihoyo.com/";
+
+/// 每日签到。路径中的游戏标识也用作 `x-rpc-signgame`。
+pub const CHECKIN_BASE_URL: &str = "https://api-takumi.mihoyo.com/event/luna";
+pub const CHECKIN_LANG: &str = "zh-cn";
+pub const GENSHIN_CHECKIN: CheckinEvent = CheckinEvent {
+    signgame: "hk4e",
+    act_id: "e202311201442471",
+};
+pub const STARRAIL_CHECKIN: CheckinEvent = CheckinEvent {
+    signgame: "hkrpg",
+    act_id: "e202304121516551",
+};
+
+pub struct CheckinEvent {
+    pub signgame: &'static str,
+    pub act_id: &'static str,
+}
+
+// 米游社「跃迁记录统计」页，核对自官方页面的脚本与文案配置：
+// <https://act.mihoyo.com/sr/event/gt-aio/gacha-records/index.html>
+
 /// 以米游社 Cookie 选定一个游戏角色，换取活动页的会话凭证 [`BADGE_TOKEN_COOKIE`]。不需要 DS。
 pub const BADGE_LOGIN_URL: &str = "https://api-takumi.mihoyo.com/common/badge/v1/login/account";
 /// 会话凭证的 Cookie 名称，由 [`BADGE_LOGIN_URL`] 的 `Set-Cookie` 返回。

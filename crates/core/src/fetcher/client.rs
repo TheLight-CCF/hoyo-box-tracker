@@ -132,6 +132,15 @@ pub(super) async fn execute_with_headers(
     http: &Client,
     request: Request,
 ) -> Result<(HeaderMap, Value), FetchError> {
+    execute_parsed(http, request, parse_envelope).await
+}
+
+/// 各接口共用响应大小限制、日志脱敏和 HTTP 错误处理。签到需要单独判断成功信封中的风控字段。
+pub(super) async fn execute_parsed<T>(
+    http: &Client,
+    request: Request,
+    parse: fn(&[u8]) -> Result<T, FetchError>,
+) -> Result<(HeaderMap, T), FetchError> {
     let path = request.url().path().to_owned();
     tracing::debug!(%path, "请求米游社接口");
 
@@ -143,7 +152,7 @@ pub(super) async fn execute_with_headers(
         .ok_or_else(|| FetchError::InvalidResponse("响应超过 16 MiB".to_owned()))?;
     tracing::debug!(%path, %status, bytes = bytes.len(), "收到米游社响应");
 
-    match parse_envelope(&bytes) {
+    match parse(&bytes) {
         // 非 2xx 时仍优先采用业务返回码，它比 HTTP 状态更具体。
         Err(err) if status.is_success() || err.retcode().is_some() => Err(err),
         _ if !status.is_success() => Err(FetchError::HttpStatus(status.as_u16())),
@@ -188,7 +197,7 @@ fn clean_message(raw: &str) -> String {
 }
 
 /// 校验响应信封；`retcode != 0` 时归类为结构化错误。
-fn parse_envelope(bytes: &[u8]) -> Result<Value, FetchError> {
+pub(super) fn parse_status(bytes: &[u8]) -> Result<Value, FetchError> {
     #[derive(Deserialize)]
     struct Status {
         retcode: i64,
@@ -204,6 +213,11 @@ fn parse_envelope(bytes: &[u8]) -> Result<Value, FetchError> {
         let message = clean_message(status.message.as_deref().unwrap_or_default());
         return Err(FetchError::from_retcode(status.retcode, message));
     }
+    Ok(envelope)
+}
+
+fn parse_envelope(bytes: &[u8]) -> Result<Value, FetchError> {
+    let envelope = parse_status(bytes)?;
     if !envelope.get("data").is_some_and(Value::is_object) {
         return Err(FetchError::InvalidResponse("缺少 data 字段".to_owned()));
     }

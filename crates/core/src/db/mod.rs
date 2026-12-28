@@ -1,9 +1,10 @@
 //! SQLite 持久化：`snapshots` 存完整快照，`diff_events` 存变更事件，`gacha_records` 存逐条的抽卡
 //! 记录，`gacha_five_star_records` 存米游社统计的五星，`item_icons` 登记本地有图标的物品。
 //!
-//! 写入口只有四个：[`Database::record`] 先与最新快照对比，没有变化就不新增记录；
+//! [`Database::record`] 先与最新快照对比，没有变化就不新增记录；
 //! [`Database::upsert_gacha_records`] 与 [`Database::upsert_five_stars`] 忽略已有的抽卡记录；
 //! [`Database::upsert_item_icons`] 以最新的登记为准。
+//! 签到奖励按游戏与月份共享，签到状态只保留每个游戏角色的最近一次查询。
 //!
 //! 两种抽卡数据各自保存、互不影响：来源与起止时间都不同，合并后抽数会重复计算。展示时只取最近
 //! 同步的一种，见 [`Database::latest_gacha_data`]。
@@ -17,7 +18,7 @@ use thiserror::Error;
 
 use crate::{
     engine::{carry_over, diff, equip_crit_score},
-    fetcher::serialize_error,
+    fetcher::{CheckinAward, CheckinInfo, serialize_error},
     models::{
         AccountSnapshot, BuildDetail, DiffEvent, GachaData, GachaFiveStarEntry, GachaPoolPity,
         GachaRecord, Game, LatestGachaIds, Stat,
@@ -97,6 +98,25 @@ CREATE TABLE IF NOT EXISTS item_icons (
     name    TEXT    NOT NULL, -- 抽卡记录只有名称可以用来查找图标
     item_id INTEGER NOT NULL, -- 图标文件的编号，见 AvatarCache
     PRIMARY KEY (game, name)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS checkin_awards (
+    game       TEXT NOT NULL,
+    year_month TEXT NOT NULL, -- YYYY-MM
+    awards     TEXT NOT NULL, -- 按签到顺序保存的奖励数组 JSON
+    PRIMARY KEY (game, year_month)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS checkin_status (
+    game            TEXT    NOT NULL,
+    uid             TEXT    NOT NULL,
+    today           TEXT    NOT NULL,
+    is_sign         INTEGER NOT NULL,
+    total_sign_day  INTEGER NOT NULL,
+    sign_cnt_missed INTEGER NOT NULL,
+    last_checked_at INTEGER NOT NULL,
+    last_result     TEXT,
+    PRIMARY KEY (game, uid)
 ) WITHOUT ROWID;
 ";
 
@@ -183,6 +203,17 @@ pub struct DbStats {
     pub snapshots: u32,
     pub events: u32,
     pub size_bytes: i64,
+}
+
+/// 最近一次查询的签到状态与本地记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckinStatus {
+    #[serde(flatten)]
+    pub info: CheckinInfo,
+    /// 毫秒时间戳。
+    pub last_checked_at: i64,
+    /// 最近的签到结果码，尚未提交签到时为 None。不要保存原始响应。
+    pub last_result: Option<String>,
 }
 
 pub struct Database {
@@ -546,6 +577,81 @@ impl Database {
             })
         })?;
         Ok(records.collect::<Result<_, _>>()?)
+    }
+
+    /// 一次替换整月的奖励，`year_month` 为服务器年月（YYYY-MM）。
+    pub fn upsert_checkin_awards(
+        &self,
+        game: Game,
+        year_month: &str,
+        awards: &[CheckinAward],
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "INSERT INTO checkin_awards (game, year_month, awards) VALUES (?1, ?2, ?3)
+             ON CONFLICT (game, year_month) DO UPDATE SET awards = excluded.awards",
+            params![game.as_str(), year_month, serde_json::to_string(awards)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn checkin_awards(
+        &self,
+        game: Game,
+        year_month: &str,
+    ) -> Result<Option<Vec<CheckinAward>>, DbError> {
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT awards FROM checkin_awards WHERE game = ?1 AND year_month = ?2",
+                params![game.as_str(), year_month],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(json.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
+    /// 较早发出的查询即使更晚写入，也不能覆盖较新的状态。
+    pub fn upsert_checkin_status(
+        &self,
+        game: Game,
+        uid: &str,
+        status: &CheckinStatus,
+    ) -> Result<(), DbError> {
+        let info = &status.info;
+        self.conn.execute(
+            "INSERT INTO checkin_status
+                (game, uid, today, is_sign, total_sign_day, sign_cnt_missed, last_checked_at, last_result)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT (game, uid) DO UPDATE SET
+                today = excluded.today,
+                is_sign = excluded.is_sign,
+                total_sign_day = excluded.total_sign_day,
+                sign_cnt_missed = excluded.sign_cnt_missed,
+                last_checked_at = excluded.last_checked_at,
+                last_result = excluded.last_result
+             WHERE excluded.last_checked_at >= checkin_status.last_checked_at",
+            params![game.as_str(), uid, info.today, info.is_sign, info.total_sign_day,
+                info.sign_cnt_missed, status.last_checked_at, status.last_result],
+        )?;
+        Ok(())
+    }
+
+    pub fn checkin_status(&self, game: Game, uid: &str) -> Result<Option<CheckinStatus>, DbError> {
+        Ok(self.conn.query_row(
+            "SELECT today, is_sign, total_sign_day, sign_cnt_missed, last_checked_at, last_result
+             FROM checkin_status WHERE game = ?1 AND uid = ?2",
+            params![game.as_str(), uid],
+            |row| Ok(CheckinStatus {
+                info: CheckinInfo {
+                    today: row.get(0)?,
+                    is_sign: row.get(1)?,
+                    total_sign_day: row.get(2)?,
+                    sign_cnt_missed: row.get(3)?,
+                },
+                last_checked_at: row.get(4)?,
+                last_result: row.get(5)?,
+            }),
+        ).optional()?)
     }
 
     /// 登记本地有图标的物品，`items` 是名称与图标文件的编号。已登记过的名称改用新的编号。
@@ -1191,6 +1297,91 @@ mod tests {
         assert_eq!(
             db.latest_snapshot(Game::StarRail, UID).unwrap(),
             Some(snapshot)
+        );
+    }
+
+    #[test]
+    fn checkin_awards_replace_one_month_and_preserve_daily_order() {
+        let temp = TempDir::new();
+        let path = temp.0.join("tracker.db");
+        let db = Database::open(&path).unwrap();
+        let award = |name: &str, cnt| CheckinAward {
+            name: name.to_owned(),
+            cnt,
+            icon: format!("https://img.mihoyo.com/{cnt}.png"),
+        };
+        let first = vec![award("甲", 2), award("乙", 1), award("甲", 2)];
+        let second = vec![award("丙", 3)];
+        assert_eq!(db.checkin_awards(Game::Genshin, "2026-06").unwrap(), None);
+        for (game, month) in [
+            (Game::Genshin, "2026-06"),
+            (Game::StarRail, "2026-06"),
+            (Game::Genshin, "2025-06"),
+        ] {
+            db.upsert_checkin_awards(game, month, &first).unwrap();
+        }
+        db.upsert_checkin_awards(Game::Genshin, "2026-06", &second)
+            .unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(
+            db.checkin_awards(Game::Genshin, "2026-06").unwrap(),
+            Some(second)
+        );
+        assert_eq!(
+            db.checkin_awards(Game::StarRail, "2026-06").unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(
+            db.checkin_awards(Game::Genshin, "2025-06").unwrap(),
+            Some(first)
+        );
+    }
+
+    #[test]
+    fn latest_checkin_status_is_isolated_by_game_and_uid() {
+        let db = memory();
+        let before = CheckinStatus {
+            info: CheckinInfo {
+                today: "2026-06-30".into(),
+                is_sign: false,
+                total_sign_day: 22,
+                sign_cnt_missed: 7,
+            },
+            last_checked_at: 1_800_000_000_000,
+            last_result: None,
+        };
+        let after = CheckinStatus {
+            info: CheckinInfo {
+                today: "2026-07-01".into(),
+                is_sign: true,
+                total_sign_day: 1,
+                sign_cnt_missed: 0,
+            },
+            last_checked_at: before.last_checked_at + 1,
+            last_result: Some("signed".into()),
+        };
+        let other = "500000002";
+        assert_eq!(db.checkin_status(Game::Genshin, UID).unwrap(), None);
+        for (game, uid) in [
+            (Game::Genshin, UID),
+            (Game::StarRail, UID),
+            (Game::Genshin, other),
+        ] {
+            db.upsert_checkin_status(game, uid, &before).unwrap();
+        }
+        db.upsert_checkin_status(Game::Genshin, UID, &after)
+            .unwrap();
+        db.upsert_checkin_status(Game::Genshin, UID, &before)
+            .unwrap();
+        assert_eq!(db.checkin_status(Game::Genshin, UID).unwrap(), Some(after));
+        assert_eq!(
+            db.checkin_status(Game::StarRail, UID).unwrap(),
+            Some(before.clone())
+        );
+        assert_eq!(
+            db.checkin_status(Game::Genshin, other).unwrap(),
+            Some(before)
         );
     }
 

@@ -1,4 +1,4 @@
-//! 角色头像与武器 / 光锥图标的本地缓存。
+//! 角色头像、武器 / 光锥及签到奖励图标的本地缓存。
 //!
 //! 图片来自米游社 CDN，请求不带 Cookie 与设备标识。只应在用户手动同步成功之后下载；界面平时只读取
 //! 本地文件，不会联网。
@@ -12,10 +12,12 @@ use std::{
 
 use futures_util::{TryStreamExt, stream};
 use reqwest::{Client, Url};
+use sha2::{Digest, Sha256};
 
 use crate::{
     fetcher::{
-        FetchError, constants::GENSHIN_WEAPON_INDEX_URL, fetch_genshin_weapon_index, read_limited,
+        CheckinAward, FetchError, constants::GENSHIN_WEAPON_INDEX_URL, fetch_genshin_weapon_index,
+        read_limited,
     },
     models::{AccountSnapshot, Game, ItemIcon},
 };
@@ -104,12 +106,25 @@ impl AvatarCache {
 
     /// 已缓存的头像（PNG）；尚未下载时返回 `None`。
     pub fn read(&self, game: Game, character_id: u32) -> Option<Vec<u8>> {
-        read_image(&self.path(game, character_id), character_id)
+        read_image(&self.path(game, character_id))
     }
 
     /// 已缓存的武器 / 光锥图标（PNG）；尚未下载时返回 `None`。
     pub fn read_item(&self, game: Game, item_id: u32) -> Option<Vec<u8>> {
-        read_image(&self.item_path(game, item_id), item_id)
+        read_image(&self.item_path(game, item_id))
+    }
+
+    /// 按奖励的原始 icon 地址读取本地 PNG，不联网。
+    pub fn read_checkin_icon(&self, game: Game, icon: &str) -> Option<Vec<u8>> {
+        read_image(&self.checkin_path(game, icon))
+    }
+
+    /// 复用匿名图片下载，同一地址的奖励即使出现多天也只下载一次。
+    pub async fn cache_checkin_icons(&self, game: Game, awards: &[CheckinAward]) {
+        let images = awards
+            .iter()
+            .map(|award| (self.checkin_path(game, &award.icon), award.icon.as_str()));
+        self.download_all(images).await;
     }
 
     pub fn has_item(&self, game: Game, item_id: u32) -> bool {
@@ -256,6 +271,18 @@ impl AvatarCache {
             .join("items")
             .join(format!("{item_id}.png"))
     }
+
+    // 奖励没有物品 ID。按 URL 摘要跨月复用，不把外部路径或查询参数写进文件名。
+    fn checkin_path(&self, game: Game, icon: &str) -> PathBuf {
+        let key: String = Sha256::digest(icon.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        self.dir
+            .join(game.as_str())
+            .join("checkin")
+            .join(format!("{key}.png"))
+    }
 }
 
 /// 个别图标的原图是 JPEG，由米游社 CDN 转换成 PNG。
@@ -266,12 +293,12 @@ fn as_png(url: &str) -> String {
     format!("{url}?x-oss-process=image/format,png")
 }
 
-fn read_image(path: &Path, id: u32) -> Option<Vec<u8>> {
+fn read_image(path: &Path) -> Option<Vec<u8>> {
     match fs::read(path) {
         Ok(bytes) => Some(bytes),
         Err(err) => {
             if err.kind() != io::ErrorKind::NotFound {
-                tracing::warn!(%err, id, "读取图片失败");
+                tracing::warn!(%err, file = ?path.file_name(), "读取图片失败");
             }
             None
         }
@@ -653,6 +680,47 @@ mod tests {
             ]
         );
         assert_eq!(cache.cached_items(Game::Genshin), [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn checkin_icons_are_anonymous_deduplicated_and_separate_from_items() {
+        let cache = TempCache::new();
+        let (origin, requests) = image_server(Value::Null);
+        let game = Game::Genshin;
+        let award = |file: &str| CheckinAward {
+            name: "奖励".into(),
+            cnt: 1,
+            icon: format!("{origin}/{file}"),
+        };
+        let awards = [
+            award("1.png"),
+            award("1.png"),
+            award("page.png"),
+            award("redirect.png"),
+        ];
+        cache.0.cache_checkin_icons(game, &awards).await;
+        assert_eq!(
+            requested(&requests),
+            ["/1.png", "/page.png", "/redirect.png"]
+        );
+        let icon = &awards[0].icon;
+        assert_eq!(
+            cache.0.read_checkin_icon(game, icon).unwrap(),
+            b"\x89PNG\r\n\x1a\nimage"
+        );
+        assert!(cache.0.read_checkin_icon(Game::StarRail, icon).is_none());
+        assert!(cache.0.read_checkin_icon(game, &awards[2].icon).is_none());
+        assert!(cache.0.read_checkin_icon(game, &awards[3].icon).is_none());
+        assert!(cache.0.read(game, 1).is_none());
+        assert!(cache.0.read_item(game, 1).is_none());
+        assert_eq!(
+            fs::read_dir(cache.0.dir.join("genshin/checkin"))
+                .unwrap()
+                .count(),
+            1
+        );
+        cache.0.cache_checkin_icons(game, &awards[..2]).await;
+        assert!(requested(&requests).is_empty());
     }
 
     /// 角色与抽卡记录的冷却互相独立，两次同步可能同时下载同一张图片。
